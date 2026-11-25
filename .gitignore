@@ -1,0 +1,11 @@
+.env
+__pycache__/
+myenv/
+db_dump.txt
+vectorstore/
+db_dump.txt
+update_mongodb.py
+.env.*
+!.env.example
+*.py[cod]
+.pytest_cache/
