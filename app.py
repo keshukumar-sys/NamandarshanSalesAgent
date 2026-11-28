@@ -568,8 +568,9 @@ def get_public_astro_pandits(purpose=None, include_ritual=False):
         "role": 1, "userType": 1, "profession": 1, "profileType": 1,
         "active": 1, "status": 1, "showOnWebsite": 1, "isVisible": 1,
         "areasOfExpertise": 1, "expertise": 1, "specialization": 1,
-        "specializations": 1, "services": 1, "bio": 1,
+        "specializations": 1, "services": 1, "servicesOffered": 1, "bio": 1,
         "experienceYears": 1, "consultationExperience": 1, "experience": 1,
+        "featured": 1, "displayOrder": 1,
         "languages": 1, "consultationModes": 1, "modes": 1,
         "chatFee": 1, "audioFee": 1, "videoFee": 1,
         "availabilityStatus": 1, "avatar": 1, "whatsappNumber": 1,
@@ -603,15 +604,29 @@ def get_public_astro_pandits(purpose=None, include_ritual=False):
         else:
             expertise_text = str(expertise_value)
         bio_text = str(doc.get("bio", ""))
-        searchable = (role + " " + expertise_text + " " + bio_text).lower()
+        services_value = doc.get("servicesOffered") or doc.get("services") or []
+        if isinstance(services_value, dict):
+            services_text = " ".join(str(v) for v in services_value.values())
+        elif isinstance(services_value, (list, tuple, set)):
+            services_text = " ".join(map(str, services_value))
+        else:
+            services_text = str(services_value)
+        searchable = (role + " " + expertise_text + " " + services_text + " " + bio_text).lower()
 
+        applying_for = str(doc.get("applyingFor", "") or "").strip().lower()
         is_astro = any(x in searchable for x in
-                       ("astrolog", "jyotish", "kundli", "kundali", "horoscope"))
+                       ("astrolog", "jyotish", "kundli", "kundali", "horoscope", "numerolog"))
         is_ritual_pandit = any(x in searchable for x in
                                ("pandit", "priest", "purohit", "pujari", "vedic ritual",
-                                "puja", "havan", "yagya", "yajna", "shanti"))
+                                "puja", "havan", "yagya", "yajna", "shanti", "katha",
+                                "griha pravesh", "wedding ritual", "bhoomi pujan"))
         if include_ritual:
             if not is_ritual_pandit:
+                continue
+            # If the profile explicitly declares its application role, respect
+            # that role; do not treat an astrologer-only profile as a Pandit.
+            if applying_for and not any(role in applying_for for role in
+                                        ("pandit", "purohit", "priest", "both")):
                 continue
         elif not is_astro:
             continue
@@ -625,10 +640,14 @@ def get_public_astro_pandits(purpose=None, include_ritual=False):
             continue
 
         public_profiles.append({
-            "name": doc.get("displayName") or doc.get("fullName") or doc.get("name") or "Verified Pandit",
+            "name": doc.get("displayName") or doc.get("fullName") or doc.get("name") or "Pandit",
             "bio": doc.get("bio", ""),
             "expertise": expertise_value,
-            "experience": doc.get("experienceYears") or doc.get("consultationExperience") or doc.get("experience") or "",
+            "services_offered": services_value if isinstance(services_value, (list, tuple, set)) else [services_value] if services_value else [],
+            "applying_for": doc.get("applyingFor", ""),
+            "featured": doc.get("featured", False),
+            "display_order": doc.get("displayOrder", 999),
+            "experience": next((doc.get(key) for key in ("experienceYears", "consultationExperience", "experience") if doc.get(key) not in (None, "")), ""),
             "languages": doc.get("languages") or [],
             "modes": doc.get("consultationModes") or doc.get("modes") or [],
             "chat_fee": doc.get("chatFee"),
@@ -659,7 +678,10 @@ def get_public_astro_pandits(purpose=None, include_ritual=False):
             exp = profile.get("expertise") or ""
             if isinstance(exp, (list, tuple, set)):
                 exp = " ".join(map(str, exp))
-            haystack = (str(exp) + " " + str(profile.get("bio", ""))).lower()
+            offered = profile.get("services_offered") or []
+            if not isinstance(offered, (list, tuple, set)):
+                offered = [offered]
+            haystack = (str(exp) + " " + " ".join(map(str, offered)) + " " + str(profile.get("bio", ""))).lower()
             if any(term in haystack for term in needles):
                 matched.append(profile)
         public_profiles = matched
@@ -670,121 +692,148 @@ def get_public_astro_pandits(purpose=None, include_ritual=False):
     ))
     return public_profiles
 
-def _format_astro_pandit_list(lang):
-    profiles = get_public_astro_pandits()
+def _top_four_pandit_profiles(profiles):
+    """Choose up to four public profiles, prioritizing availability and experience."""
+    def experience_score(profile):
+        value = str(profile.get("experience") or "")
+        match = re.search(r"\d+(?:\.\d+)?", value)
+        try:
+            return float(match.group()) if match else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    return sorted(
+        profiles,
+        key=lambda profile: (
+            not bool(profile.get("featured", False)),
+            str(profile.get("availability", "")).strip().lower()
+            not in ("online", "available"),
+            -experience_score(profile),
+            int(profile.get("display_order") or 999),
+            str(profile.get("name", "")).lower(),
+        ),
+    )[:4]
+
+
+def _pandit_list_card_lines(profiles, purpose=None):
+    """Compact Pandit display: name, experience and relevant ritual specialization only."""
+    lines = []
+    for index, profile in enumerate(profiles, 1):
+        # Show the profile's actual specialization first. Services offered are
+        # only a fallback when the profile has no specialization field.
+        expertise = profile.get("expertise") or profile.get("services_offered") or "Vedic rituals"
+        if isinstance(expertise, dict):
+            expertise = list(expertise.values())
+        if isinstance(expertise, (list, tuple, set)):
+            expertise_items = [str(value).strip() for value in expertise if str(value).strip()]
+            expertise = ", ".join(expertise_items[:4])
+        expertise = re.sub(r"\s+", " ", str(expertise)).strip()
+
+        experience = profile.get("experience")
+        if experience:
+            experience_text = str(experience).strip()
+            if not re.search(r"\byears?\b", experience_text, re.I):
+                experience_text += " years"
+        else:
+            experience_text = "Not listed"
+
+        lines.append(f"{index}. **{profile['name']}**")
+        lines.append(f"   ✨ Experience: {experience_text}")
+        lines.append(f"   🪔 Specialization: {expertise}")
+        lines.append("")
+    return lines
+
+
+def _format_astro_pandit_list(lang, purpose=None, limit=4):
+    profiles = get_public_astro_pandits(purpose=purpose)
+    profiles = _top_four_pandit_profiles(profiles)[:limit]
     st.session_state.astro_pandit_options = profiles
     if not profiles:
         if lang == "english":
-            return ("🙏 Yes, Naman Darshan offers Kundali preparation and astrology consultation "
-                    "through experienced specialists. Please view our official astrology page "
-                    f"or contact our team: {ASTRO_OFFICIAL_LINK}\nWhatsApp: {SALES_WHATSAPP}")
-        return ("🙏 Haan, Naman Darshan par Kundali preparation aur astrology consultation ke liye "
-                "experienced specialists available hain. Official page dekhiye ya hamari team se "
-                f"sampark karein: {ASTRO_OFFICIAL_LINK}\nWhatsApp: {SALES_WHATSAPP}")
+            message = (f"🙏 No published expert profile matching {purpose.title()} could be verified right now. "
+                       if purpose else "🙏 No published astrology expert profile could be verified right now. ")
+            return message + f"Please visit the official page: {ASTRO_OFFICIAL_LINK}"
+        message = (f"🙏 {purpose.title()} se matching koi published expert profile verify nahi ho payi. "
+                   if purpose else "🙏 Abhi koi published astrology expert profile verify nahi ho payi. ")
+        return message + f"Official page dekhiye: {ASTRO_OFFICIAL_LINK}"
 
-    lines = []
-    for i, p in enumerate(profiles, 1):
-        exp = f"{p['experience']} years experience" if p["experience"] else ""
-        expertise = p["expertise"]
-        if isinstance(expertise, list):
-            expertise = ", ".join(str(x) for x in expertise)
-        lang_values = p.get("languages") or []
-        if not isinstance(lang_values, (list, tuple, set)):
-            lang_values = [lang_values]
-        mode_values = p.get("modes") or []
-        if not isinstance(mode_values, (list, tuple, set)):
-            mode_values = [mode_values]
-        langs = ", ".join(str(x) for x in lang_values)
-        modes = ", ".join(str(x) for x in mode_values)
-        lines.append(f"{i}. {p['name']}")
-        if exp:
-            lines.append(f"   • Experience: {exp}")
-        if expertise:
-            lines.append(f"   • Specialization: {expertise}")
-        if langs:
-            lines.append(f"   • Languages: {langs}")
-        if modes:
-            lines.append(f"   • Consultation: {modes}")
-        if p["availability"]:
-            lines.append(f"   • Availability: {p['availability']}")
+    lines = _pandit_list_card_lines(profiles)
     if lang == "english":
-        intro = ("🙏 Absolutely! Naman Darshan offers Kundali preparation and astrology consultation "
-                 "with experienced Pandits and specialized astrology experts. They can guide you "
-                 "personally through the process.\n\n"
-                 "Available experts:")
-        ending = ("\n\nPlease select a Pandit/astrologer by sending the number or name. "
-                  "I will then share their profile and the official consultation link.")
+        intro = (f"🙏 **Pandits for {purpose.title()}**" if purpose else "🙏 **Our Featured Pandits**")
+        ending = (
+            "\nView more available Pandits on the official Naman Darshan page: "
+            f"{ASTRO_OFFICIAL_LINK}"
+            "\n\nReply with the Pandit's number or name to select."
+        )
     else:
-        intro = ("🙏 Bilkul! Naman Darshan par Kundali banwane aur astrology consultation ki service available hai. "
-                 "Hamare experienced Pandit ji aur astrology experts aapko personally guide karenge.\n\n"
-                 "Available experts:")
-        ending = ("\n\nKripya Pandit ji ko number ya naam se select kijiye. "
-                  "Uske baad main unki profile aur official consultation link share karunga.")
-    return intro + "\n" + "\n".join(lines) + ending
+        intro = (f"🙏 **{purpose.title()} ke liye Pandits**" if purpose else "🙏 **Hamare Featured Pandits**")
+        ending = (
+            "\nAur Pandits ke liye Naman Darshan ka official page dekhein: "
+            f"{ASTRO_OFFICIAL_LINK}"
+            "\n\nPandit ji ko select karne ke liye unka number ya naam bhejein."
+        )
+    return intro + "\n\n" + "\n".join(lines).rstrip() + ending
+
+
+def _extract_pandit_purpose(user_query):
+    low = str(user_query or "").lower()
+    known_purposes = (
+        "mahamrityunjaya jaap", "satyanarayan katha", "griha pravesh", "grih pravesh",
+        "gruh pravesh", "rudrabhishek", "navgraha puja", "navagraha puja",
+        "vastu shanti", "bhoomi pujan", "wedding rituals", "marriage rituals",
+        "bhagwat katha", "naamkaran", "mundan", "shradh", "shraadh",
+        "gruh shanti", "grih shanti", "griha shanti", "grah shanti", "graha shanti",
+        "havan", "yagya", "yajna", "puja", "pooja", "ritual"
+    )
+    for purpose in known_purposes:
+        if re.search(r"\b" + re.escape(purpose) + r"\b", low):
+            return purpose.title()
+    cleaned = re.sub(r"\b(please|i|need|want|book|booking|a|an|the|pandit|ji|for|to|arrange|me|mujhe|mere|meri|mera|chahiye|karna|karni|karo|hai|hain|ke|ki|ka|liye|liya)\b", " ", low)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .,!?:-")
+    return cleaned.title() if cleaned else None
 
 
 def _format_ritual_pandit_list(user_query, lang):
-    """Show public Pandits whose listed expertise matches the requested ritual."""
-    purpose = "gruh shanti" if any(term in user_query.lower() for term in
-              ("gruh shanti", "grih shanti", "griha shanti", "grah shanti", "graha shanti", "गृह शांति", "ग्रह शांति")) else None
-    matched = get_public_astro_pandits(purpose=purpose, include_ritual=True)
-    all_profiles = matched
+    """Show four public, featured ritual Pandits; fill a short purpose match with other eligible profiles."""
+    purpose = _extract_pandit_purpose(user_query)
+    matched = get_public_astro_pandits(purpose=purpose, include_ritual=True) if purpose else []
     exact_match = bool(matched)
-    if purpose and not matched:
-        all_profiles = get_public_astro_pandits(include_ritual=True)
-
+    all_profiles = _top_four_pandit_profiles(matched)
+    if len(all_profiles) < 4:
+        remaining = _top_four_pandit_profiles(get_public_astro_pandits(include_ritual=True))
+        seen = {str(p.get("name", "")).strip().lower() for p in all_profiles}
+        for profile in remaining:
+            key = str(profile.get("name", "")).strip().lower()
+            if key not in seen:
+                all_profiles.append(profile)
+                seen.add(key)
+            if len(all_profiles) == 4:
+                break
+    all_profiles = all_profiles[:4]
     st.session_state.astro_pandit_options = all_profiles
+    st.session_state.pandit_booking_purpose = purpose or str(user_query or "").strip()
+
     if not all_profiles:
         if lang == "english":
-            return ("I couldn't verify a currently published Pandit profile for this request. "
-                    f"Please contact our team so they can confirm the right expert: {SALES_WHATSAPP}")
-        return ("Is request ke liye abhi koi published Pandit profile verify nahi ho payi. "
-                f"Sahi expert confirm karne ke liye hamari team se sampark karein: {SALES_WHATSAPP}")
+            return ("🙏 No public Pandit profiles are available right now. "
+                    f"Please visit the official Naman Darshan page: {ASTRO_OFFICIAL_LINK}")
+        return ("🙏 Abhi public Pandit profiles available nahi hain. "
+                f"Official Naman Darshan page dekhein: {ASTRO_OFFICIAL_LINK}")
 
-    lines = []
-    for i, profile in enumerate(all_profiles, 1):
-        exp = profile.get("experience") or "Not listed"
-        expertise = profile.get("expertise") or "Specialization not listed"
-        if isinstance(expertise, (list, tuple, set)):
-            expertise = ", ".join(map(str, expertise))
-        if isinstance(expertise, dict):
-            expertise = ", ".join(f"{k}: {v}" for k, v in expertise.items())
-        langs = profile.get("languages") or []
-        if not isinstance(langs, (list, tuple, set)):
-            langs = [langs]
-        lines.append(f"{i}. {profile['name']}")
-        lines.append(f"   • Experience: {exp}")
-        lines.append(f"   • Specialization: {expertise}")
-        if langs:
-            lines.append(f"   • Languages: {', '.join(map(str, langs))}")
-        if profile.get("availability"):
-            lines.append(f"   • Availability: {profile['availability']}")
-
+    lines = _pandit_list_card_lines(all_profiles, purpose=purpose)
     if lang == "english":
-        if purpose and exact_match:
-            intro = "🙏 Here are the published Pandit profiles whose listed expertise matches Gruh/Griha Shanti:"
-        elif purpose:
-            intro = ("🙏 I couldn't find a profile explicitly listing Gruh/Griha Shanti. "
-                     "Here are the currently published Pandit profiles; please confirm the ritual with the expert:")
-        else:
-            intro = "🙏 Here are the currently published Pandit profiles:"
-        ending = ("\n\nSelect a Pandit by sending the number or name. "
-                  "I'll share the selected public profile and official contact link.")
+        intro = f"🙏 **Pandits for {purpose}**" if purpose and exact_match else "🙏 **Featured Pandits**"
+        ending = "\n\nSelect a Pandit by sending the number or name."
     else:
-        if purpose and exact_match:
-            intro = "🙏 Ye published Pandit profiles hain jinki listed specialization Gruh/Griha Shanti se match karti hai:"
-        elif purpose:
-            intro = ("🙏 Kisi profile mein Gruh/Griha Shanti explicitly listed nahi mili. "
-                     "Neeche currently published Pandit profiles hain; ritual expert se confirm kar lijiye:")
-        else:
-            intro = "🙏 Ye currently published Pandit profiles available hain:"
-        ending = ("\n\nPandit ji ko number ya naam se select kijiye. "
-                  "Main selected profile aur official contact link share karunga.")
-    return intro + "\n\n" + "\n".join(lines) + ending
+        intro = f"🙏 **{purpose} ke liye Pandits**" if purpose and exact_match else "🙏 **Featured Pandits**"
+        ending = "\n\nPandit ji ko number ya naam se select karein."
+    return intro + "\n\n" + "\n".join(lines).rstrip() + ending
 
 def _format_selected_astro_pandit(profile, lang):
     expertise = profile.get("expertise", "")
-    if isinstance(expertise, list):
+    if isinstance(expertise, dict):
+        expertise = ", ".join(str(x) for x in expertise.values())
+    elif isinstance(expertise, (list, tuple, set)):
         expertise = ", ".join(str(x) for x in expertise)
     language_values = profile.get("languages") or []
     if not isinstance(language_values, (list, tuple, set)):
@@ -839,6 +888,30 @@ def handle_astro_selection(user_input, lang):
                 break
     if selected:
         st.session_state.selected_astro_pandit = selected["name"]
+        if st.session_state.get("pending_intent") == "pandit_select":
+            st.session_state.selected_astro_pandit_type = "pandit"
+            purpose = st.session_state.get("pandit_booking_purpose") or "Pandit service"
+            st.session_state.booking_data = {
+                "type": "Pandit Booking",
+                "service_category": "Pandit Booking",
+                "selected_service": str(purpose),
+                "selected_temple": "",
+                "service_details": f"Pandit arrangement requested for: {purpose}",
+                "selected_expert": selected["name"],
+            }
+            st.session_state.pending_intent = "pandit_booking_offer"
+            exp = selected.get("experience") or "Not listed"
+            offered = selected.get("services_offered") or selected.get("expertise") or "Vedic rituals"
+            if isinstance(offered, (list, tuple, set)):
+                offered = ", ".join(map(str, list(offered)[:4]))
+            if lang == "english":
+                return (f"🙏 **Selected Pandit: {selected['name']}**\n"
+                        f"Experience: {exp}\nSpecialization: {offered}\n\n"
+                        "Would you like to book this Pandit? Reply **YES** to continue.")
+            return (f"🙏 **Selected Pandit: {selected['name']}**\n"
+                    f"Experience: {exp}\nSpecialization: {offered}\n\n"
+                    "Kya aap in Pandit ji ko book karna chahenge? Aage badhne ke liye **HAAN** likhein.")
+        st.session_state.selected_astro_pandit_type = "astro"
         st.session_state.pending_intent = ""
         return _format_selected_astro_pandit(selected, lang)
     if lang == "english":
@@ -879,10 +952,16 @@ def _clean_text(value, max_chars=900):
     value = re.sub(r"\s+", " ", value).strip()
     return value[:max_chars]
 
+def _is_pandit_booking_request(text):
+    low = str(text or "").lower()
+    explicit_phrase = bool(re.search(r"\b(pandit booking|book pandit|booking pandit|pandit chahiye|pandit arrange|need a pandit|hire a pandit)\b", low))
+    natural_phrase = "pandit" in low and any(term in low for term in ("book", "booking", "chahiye", "karna", "karni", "arrange", "need", "hire"))
+    return explicit_phrase or natural_phrase
+
+
 def _service_category(text):
-    low = text.lower()
-    if any(w in low for w in ["temple", "temples", "mandir"]):
-        return "temples"
+    """Detect a requested service before the generic word 'temple/mandir'."""
+    low = str(text or "").lower()
     if any(w in low for w in ["chadhava", "chadava", "offering"]):
         return "chadhavas"
     if any(w in low for w in ["prasad", "prasadam"]):
@@ -895,6 +974,8 @@ def _service_category(text):
         return "darshans"
     if any(w in low for w in ["yatra", "package", "tour", "pilgrimage"]):
         return "yatra"
+    if any(w in low for w in ["temple", "temples", "mandir"]):
+        return "temples"
     return None
 
 def _is_list_request(text):
@@ -902,148 +983,548 @@ def _is_list_request(text):
     return (any(w in low for w in ["list", "all", "available", "show", "batao", "dikhao", "kaunse", "konse", "what do you have", "options"])
             or bool(re.search(r"\b(in|of)\s+[a-z]", low)))
 
+
+def _service_categories_requested(text):
+    low = text.lower()
+    patterns = {
+        "pujas": r"\b(puja|pujas|pooja|poojas|ritual)\b",
+        "chadhavas": r"\b(chadhava|chadhavas|chadava|offering|offerings)\b",
+        "prasadams": r"\b(prasad|prasadam|prasadams)\b",
+        "darshans": r"\b(darshan|darshans)\b",
+        "aartis": r"\b(aarti|aartis|arti)\b",
+        "yatra": r"\b(yatra|packages?|tour|pilgrimage)\b",
+    }
+    return [category for category, pattern in patterns.items() if re.search(pattern, low)]
+
 def _is_order_record(doc):
     # packages.json currently contains order transactions (items/totalAmount/payment), not a Yatra catalogue.
     return any(k in doc for k in ["payment", "totalAmount"]) or (
         "items" in doc and not any(k in doc for k in ["packageName", "itinerary", "destination", "title"])
     )
 
-def _format_service_doc(category, doc, lang):
-    title = _doc_title(doc) or "Service"
-    if lang == "english":
-        labels = {
-            "temples": "Temple", "pujas": "Puja", "chadhavas": "Chadhava",
-            "prasadams": "Prasadam", "darshans": "Darshan", "aartis": "Aarti", "yatra": "Yatra package"
-        }
-        parts = [f"🙏 {title}"]
-        fields = [
-            ("location", "Location"), ("address", "Address"), ("description", "Description"),
-            ("about", "About"), ("longDescription", "Details"), ("benefits", "Benefits"),
-            ("significance", "Significance"), ("samagri", "Samagri"), ("timing", "Timing"),
-            ("duration", "Duration"), ("entryFee", "Entry fee"), ("templeTimings", "Temple timings"),
-            ("connectivity", "How to reach"), ("features", "Features"), ("inclusions", "Inclusions"),
-        ]
-    else:
-        labels = {
-            "temples": "Mandir", "pujas": "Puja", "chadhavas": "Chadhava",
-            "prasadams": "Prasadam", "darshans": "Darshan", "aartis": "Aarti", "yatra": "Yatra package"
-        }
-        parts = [f"🙏 {title}"]
-        fields = [
-            ("location", "Location"), ("address", "Address"), ("description", "Jankari"),
-            ("about", "Parichay"), ("longDescription", "Vistar se jankari"), ("benefits", "Labh"),
-            ("significance", "Mahattva"), ("samagri", "Samagri"), ("timing", "Samay"),
-            ("duration", "Duration"), ("entryFee", "Entry fee"), ("templeTimings", "Mandir timings"),
-            ("connectivity", "Kaise pahunchein"), ("features", "Features"), ("inclusions", "Inclusions"),
-        ]
-    for key, label in fields:
+def _service_field(doc, *keys):
+    for key in keys:
         value = doc.get(key)
-        if value:
-            parts.append(f"{label}: {_clean_text(value, 650)}")
-    faqs = doc.get("faqs") or []
-    if faqs:
-        parts.append("FAQs:")
-        for faq in faqs[:3]:
-            if isinstance(faq, dict) and (faq.get("question") or faq.get("answer")):
-                parts.append(f"• {_clean_text(faq.get('question'), 180)} — {_clean_text(faq.get('answer'), 350)}")
+        if value not in (None, "", [], {}):
+            return value
+    return ""
+
+
+def _format_service_doc(category, doc, lang, include_prompt=True):
+    title = _doc_title(doc) or _clean_text(_service_field(doc, "type", "serviceName"), 180) or "Service"
+    temple = _service_field(doc, "temple", "templeName", "destination")
+    location = _service_field(doc, "location", "state", "city")
+    description = _service_field(doc, "description", "about", "details", "longDescription")
+    duration = _service_field(doc, "duration", "timeRequired")
+    timing = _service_field(doc, "timing", "darshan_timings", "templeTimings", "pujaTiming")
+    price = _service_field(doc, "price", "amount", "fee", "entry_fee", "entryFee", "cost")
+    label = {
+        "temples": "Temple", "pujas": "Puja", "chadhavas": "Chadhava",
+        "prasadams": "Prasadam", "darshans": "Darshan", "aartis": "Aarti", "yatra": "Yatra package"
+    }.get(category, "Service")
+    parts = [f"🙏 {label}: {title}"]
+    if temple and str(temple).strip().lower() != title.strip().lower():
+        parts.append(f"Temple/Destination: {_clean_text(temple, 160)}" if lang == "english" else f"Mandir/Destination: {_clean_text(temple, 160)}")
+    if location:
+        parts.append(f"Location: {_clean_text(location, 160)}" if lang == "english" else f"Location: {_clean_text(location, 160)}")
+    if duration:
+        parts.append(f"Duration: {_clean_text(duration, 160)}")
+    if timing:
+        parts.append(f"Timing: {_clean_text(timing, 200)}" if lang == "english" else f"Samay: {_clean_text(timing, 200)}")
+    if price != "":
+        parts.append(f"Price/Fee: {_clean_text(price, 100)}" if lang == "english" else f"Price/Fee: {_clean_text(price, 100)}")
+    if description:
+        parts.append(f"Details: {_clean_text(description, 180)}" if lang == "english" else f"Jankari: {_clean_text(description, 180)}")
+    if not any([temple, location, duration, timing, price, description]):
+        for key in ("benefits", "significance", "samagri", "features", "inclusions"):
+            value = doc.get(key)
+            if value:
+                parts.append(f"{key.title()}: {_clean_text(value, 250)}")
+    if include_prompt:
+        parts.append("\nIf you want to proceed, say 'book this service'." if lang == "english"
+                     else "\nAgar aap is service ki booking karna chahte hain, 'book this service' likhein.")
+    return "\n".join(parts)
+
+
+
+def _temple_plain_description(temple_doc, limit=420):
+    value = _service_field(temple_doc, "description", "about", "details")
+    value = re.sub(r"<[^>]+>", " ", str(value or ""))
+    return _clean_text(value, limit)
+
+
+def _temple_detail_answer(temple_doc, lang):
+    name = _doc_title(temple_doc) or "Temple"
+    location = _service_field(temple_doc, "location", "address", "state", "city")
+    description = _temple_plain_description(temple_doc, 460)
+    schedules = temple_doc.get("darshanSchedule") or []
+    if isinstance(schedules, dict):
+        schedules = [schedules]
+    schedule_lines = []
+    for item in schedules[:3]:
+        if isinstance(item, dict):
+            label = item.get("label") or "Schedule"
+            timing = item.get("time") or item.get("timing") or ""
+            if timing:
+                schedule_lines.append(f"• {label}: {_clean_text(timing, 180)}")
+    visitor = temple_doc.get("visitorGuide") or []
+    if isinstance(visitor, dict):
+        visitor = [visitor]
+    guide_lines = []
+    for item in visitor[:2]:
+        if isinstance(item, dict) and (item.get("title") or item.get("text")):
+            guide_lines.append(f"• {item.get('title', 'Visitor information')}: {_clean_text(item.get('text', ''), 160)}")
     if lang == "english":
-        parts.append("\nWould you like details about this service or help with booking?")
+        parts = [f"🙏 **{name}**"]
+        if location:
+            parts.append(f"Location: {_clean_text(location, 160)}")
+        if description:
+            parts.append(f"About: {description}")
+        if schedule_lines:
+            parts.append("Temple schedule:\n" + "\n".join(schedule_lines))
+        if guide_lines:
+            parts.append("Visitor information:\n" + "\n".join(guide_lines))
+        parts.append("\nWould you like to explore Yatra, Darshan, Puja, Chadhava, Prasadam or Aarti?")
     else:
-        parts.append("\nKya aapko is service ki aur jankari chahiye ya booking mein help karun?")
+        parts = [f"🙏 **{name}**"]
+        if location:
+            parts.append(f"Location: {_clean_text(location, 160)}")
+        if description:
+            parts.append(f"Jankari: {description}")
+        if schedule_lines:
+            parts.append("Mandir schedule:\n" + "\n".join(schedule_lines))
+        if guide_lines:
+            parts.append("Yatri jankari:\n" + "\n".join(guide_lines))
+        parts.append("\nAap Yatra, Darshan, Puja, Chadhava, Prasadam ya Aarti mein se kya dekhna chahenge?")
     return "\n\n".join(parts)
 
+
+def _temple_category_fallback(category, temple_doc, temple_name, lang):
+    """Use the selected temple's own description, schedules, FAQs and visitor guide as a helpful fallback."""
+    if not temple_doc:
+        return None
+    name = _doc_title(temple_doc) or temple_name or "this temple"
+    schedules = temple_doc.get("darshanSchedule") or []
+    if isinstance(schedules, dict):
+        schedules = [schedules]
+    faqs = temple_doc.get("faqs") or []
+    if isinstance(faqs, dict):
+        faqs = [faqs]
+    visitor = temple_doc.get("visitorGuide") or []
+    if isinstance(visitor, dict):
+        visitor = [visitor]
+    desc = _temple_plain_description(temple_doc, 380)
+
+    terms = {
+        "yatra": ("yatra", "pilgrim", "registration", "route", "trek", "distance", "road", "ropeway", "season", "access"),
+        "darshans": ("darshan", "timing", "hours", "open", "season", "sanctum"),
+        "pujas": ("puja", "pooja", "worship", "ritual", "deity", "shiva", "goddess", "offering", "abhishek"),
+        "chadhavas": ("chadhava", "offering", "flag", "dhwaja", "bhog", "flowers", "rice"),
+        "prasadams": ("prasad", "prasadam", "rice", "potato", "bhog"),
+        "aartis": ("aarti", "arti", "ritual schedule"),
+    }.get(category, ())
+
+    snippets = []
+    if category in ("darshans", "aartis"):
+        for item in schedules:
+            if not isinstance(item, dict):
+                continue
+            label = str(item.get("label") or "")
+            timing = item.get("time") or item.get("timing") or ""
+            if timing and any(term in label.lower() for term in terms):
+                snippets.append(f"{label}: {_clean_text(timing, 190)}")
+    for item in visitor:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("title") or "")
+        body = str(item.get("text") or "")
+        if any(term in (label + " " + body).lower() for term in terms):
+            snippets.append(f"{label}: {_clean_text(body, 190)}")
+    for item in faqs:
+        if not isinstance(item, dict):
+            continue
+        question = str(item.get("question") or "")
+        answer = str(item.get("answer") or "")
+        if any(term in (question + " " + answer).lower() for term in terms):
+            snippets.append(_clean_text(answer, 220))
+        if len(snippets) >= 3:
+            break
+
+    # The temple's own description is the safe fallback when the selected category
+    # has no dedicated schedule or offering record.
+    if not snippets:
+        if category == "aartis":
+            snippets.append("A separate Aarti time is not listed in the temple information. Please confirm the current schedule with the temple before visiting.")
+        elif category == "chadhavas":
+            snippets.append("The temple information does not describe a specific Chadhava item. Tell me what you would like to offer, and I can help send a request for confirmation.")
+        elif category == "prasadams":
+            snippets.append("The temple information does not describe a separate packaged Prasadam item. I can help you enquire about the temple's current Prasadam arrangements.")
+        elif desc:
+            snippets.append(desc)
+        else:
+            snippets.append("The temple team can confirm the exact arrangements for this service.")
+
+    label = {"yatra": "Yatra", "darshans": "Darshan", "pujas": "Puja",
+             "chadhavas": "Chadhava", "prasadams": "Prasadam", "aartis": "Aarti"}.get(category, "Service")
+    if lang == "english":
+        body = "\n".join(f"• {item}" for item in snippets[:3])
+        prompt = "\n\nWould you like our team to help arrange this service?"
+    else:
+        body = "\n".join(f"• {item}" for item in snippets[:3])
+        prompt = "\n\nKya aap is service ke liye booking request dena chahenge?"
+
+    booking_type = {"yatra": "Yatra Booking", "darshans": "Darshan Booking", "pujas": "Puja Booking",
+                    "chadhavas": "Chadhava Booking", "prasadams": "Prasadam Booking", "aartis": "Aarti Booking"}.get(category, "Service Booking")
+    st.session_state.booking_data = {
+        "type": booking_type,
+        "service_category": category,
+        "selected_service": f"{label} request",
+        "selected_temple": name,
+        "service_details": " | ".join(snippets[:3]),
+    }
+    return f"🙏 **{label} at {name}**\n{body}{prompt}"
+
+def _temple_identity_tokens(value):
+    """Return distinctive words used to identify a temple without generic suffixes."""
+    ignored = {"temple", "temples", "mandir", "mandirs", "shri", "sri", "the", "ji", "at", "of",
+               "i", "want", "need", "show", "tell", "me", "about", "please", "which", "what",
+               "service", "puja", "pooja", "yatra", "darshan", "chadhava", "chadava",
+               "prasad", "prasadam", "aarti", "arti", "list", "options", "available", "in", "for"}
+    return [token for token in re.findall(r"[a-z0-9]+", str(value or "").lower())
+            if token not in ignored]
+
+
+def _matches_temple_identity(candidate, requested):
+    """Require the requested temple's distinctive identity, never a generic word match."""
+    wanted = _temple_identity_tokens(requested)
+    available = set(_temple_identity_tokens(candidate))
+    if not wanted:
+        return False
+    # A one-word temple name (e.g. Somnath) must match as a complete token.
+    # Multi-word names must match every distinctive word to avoid cross-temple leakage.
+    return all(token in available for token in wanted)
+
+
+def _doc_matches_temple(doc, temple_name):
+    if not temple_name:
+        return False
+    # When an explicit temple/destination field exists, it is authoritative.
+    # Do not let a service title mentioning another temple override that field.
+    primary = [doc.get(k, "") for k in ("temple", "templeName", "destination")]
+    primary = [value for value in primary if value not in (None, "", [], {})]
+    if primary:
+        fields = primary + [doc.get(k, "") for k in ("location", "city", "state", "address")]
+    else:
+        # Some catalogue records embed the temple only in their title/name.
+        fields = [doc.get(k, "") for k in ("name", "title", "packageName", "location", "city", "state", "address")]
+    haystack = " ".join(str(value) for value in fields if value not in (None, "", [], {}))
+    return _matches_temple_identity(haystack, temple_name)
+
+
+def _doc_is_general_temple_service(doc):
+    explicit = [doc.get(k) for k in ("temple", "templeName", "destination")]
+    if any(value not in (None, "", [], {}) for value in explicit):
+        return False
+    location = str(doc.get("location") or "").strip().lower()
+    state = str(doc.get("state") or "").strip().lower()
+    return location in {"any temple", "temple", "all temples"} or (state == "all" and location == "")
+
+
+def _find_named_temple(user_input, db):
+    """Resolve only an explicitly named catalogue temple; generic 'temple' never matches."""
+    query_tokens = set(_temple_identity_tokens(user_input))
+    if not query_tokens:
+        return None
+
+    try:
+        temples = _get_collection_docs(db, SERVICE_COLLECTIONS["temples"], 1000)
+    except Exception:
+        temples = []
+
+    matches = []
+    for temple in temples:
+        name = _doc_title(temple)
+        name_tokens = set(_temple_identity_tokens(name))
+        # The distinctive words of a catalogue temple must be present in the
+        # user's message. A one-word selection may also match a longer title.
+        if name and name_tokens and (name_tokens.issubset(query_tokens) or query_tokens.issubset(name_tokens)):
+            matches.append((len(name_tokens), len(name), temple))
+    if matches:
+        matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return matches[0][2]
+
+    # Fallback only to explicit temple/destination fields in service records.
+    # Do not match on generic service title words or partial words.
+    for category, collections in SERVICE_COLLECTIONS.items():
+        if category == "temples":
+            continue
+        for doc in _get_collection_docs(db, collections, 1000):
+            temple = _service_field(doc, "temple", "templeName", "destination")
+            temple_tokens = set(_temple_identity_tokens(temple))
+            if temple and temple_tokens and (temple_tokens.issubset(query_tokens) or query_tokens.issubset(temple_tokens)):
+                return {"name": str(temple), "location": _service_field(doc, "location", "state", "city")}
+    return None
+
+
+def _store_service_options(options, lang, context=""):
+    st.session_state.service_options = options
+    st.session_state.booking_data = {}
+    st.session_state.selected_service_record = None
+    st.session_state.selected_astro_pandit = None
+    st.session_state.selected_astro_pandit_type = None
+    st.session_state.pandit_booking_purpose = ""
+    st.session_state.pending_intent = "service_select"
+    st.session_state.service_context = context
+    lines = []
+    for i, item in enumerate(options[:5], 1):
+        doc = item["doc"]
+        category = item["category"]
+        title = _doc_title(doc) or _clean_text(_service_field(doc, "type", "serviceName"), 120) or "Service"
+        duration = _service_field(doc, "duration", "timeRequired")
+        timing = _service_field(doc, "timing", "darshan_timings", "templeTimings", "pujaTiming")
+        price = _service_field(doc, "price", "amount", "fee", "entry_fee", "entryFee", "cost")
+        desc = _service_field(doc, "description", "about", "details", "longDescription")
+        category_label = {"pujas": "Puja", "chadhavas": "Chadhava", "prasadams": "Prasadam",
+                          "darshans": "Darshan", "aartis": "Aarti", "yatra": "Yatra"}.get(category, "Service")
+        details = [f"{i}. **{_clean_text(title, 120)}**", category_label]
+        if duration:
+            details.append(f"Duration: {_clean_text(duration, 45)}")
+        if timing:
+            details.append(f"Timing: {_clean_text(timing, 55)}")
+        if price != "":
+            details.append(f"Price: {_clean_text(price, 35)}")
+        elif desc:
+            details.append(_clean_text(desc, 85))
+        lines.append(" — ".join(details))
+    heading = "Available options" + (f" for {context}" if context else "")
+    if lang == "english":
+        ending = "\n\nReply with an option number or name to see its details. Booking starts only when you ask to book."
+    else:
+        ending = "\n\nDetails ke liye option ka number ya naam bhejein. Booking tabhi shuru hogi jab aap booking kahenge."
+    if len(options) > 5:
+        ending = ending.replace("\n\n", f"\n\nShowing 5 of {len(options)} matching options. ", 1)
+    return "🙏 **" + heading + "**\n\n" + "\n".join(lines) + ending
+
+
+def _select_service_option(user_input, lang):
+    options = st.session_state.get("service_options") or []
+    if not options:
+        return None
+    low = user_input.lower().strip()
+    selected = None
+    match = re.fullmatch(r"(?:option\s*)?#?\s*(\d{1,2})", low)
+    if match:
+        idx = int(match.group(1)) - 1
+        if 0 <= idx < len(options):
+            selected = options[idx]
+    if selected is None:
+        for item in options:
+            doc = item["doc"]
+            title = (_doc_title(doc) or _clean_text(_service_field(doc, "type", "serviceName"), 160)).lower()
+            if title and (title == low or title in low):
+                selected = item
+                break
+    if selected is None:
+        # A fresh category query should go back to the catalogue flow, but exact
+        # service/package names (even if they contain "Yatra" or "Darshan")
+        # must still be selectable from the displayed options.
+        if _service_category(low) and len(low.split()) <= 4 and not re.fullmatch(r"\d+", low):
+            return None
+        return None
+    doc = selected["doc"]
+    category = selected["category"]
+    title = _doc_title(doc) or _clean_text(_service_field(doc, "type", "serviceName"), 160) or "Service"
+    temple = _service_field(doc, "temple", "templeName", "destination")
+    booking_data = dict(st.session_state.get("booking_data") or {})
+    booking_data.update({
+        "service_category": category,
+        "selected_service": title,
+        "selected_temple": str(temple or st.session_state.get("service_context") or ""),
+        "service_details": _clean_text(_service_field(doc, "description", "about", "details"), 500),
+        "type": {
+            "pujas": "Puja Booking", "chadhavas": "Chadhava Booking", "prasadams": "Prasadam Booking",
+            "darshans": "Darshan Booking", "aartis": "Aarti Booking", "yatra": "Yatra Booking",
+            "temples": "Temple Service Booking"
+        }.get(category, "Service Booking")
+    })
+    st.session_state.booking_data = booking_data
+    st.session_state.selected_service_record = doc
+    st.session_state.pending_intent = "await_service_category" if st.session_state.get("last_temple") else ""
+    st.session_state.service_options = []
+    detail = _format_service_doc(category, doc, lang, include_prompt=False)
+    prompt = ("\n\nWould you like to book this selected service?" if lang == "english"
+              else "\n\nKya aap is selected service ki booking karna chahenge?")
+    return detail + prompt
+
+
 def database_service_answer(user_input, lang):
+    """Show only the requested service category, scoped to a selected destination when present."""
     db = get_db()
     if db is None:
         return None
-    category = _service_category(user_input)
-    if category is None:
-        return None
 
+    requested_categories = _service_categories_requested(user_input)
+    category = _service_category(user_input)
+    low = user_input.lower()
+    location_filter = None
+    for location_name, aliases in _LOCATION_ALIASES.items():
+        if any(re.search(r"\b" + re.escape(alias) + r"\b", low) for alias in aliases):
+            location_filter = location_name
+            break
+
+    def filter_by_location(records):
+        if not location_filter:
+            return records
+        aliases = _LOCATION_ALIASES.get(location_filter, (location_filter,))
+        location_text = " ".join(aliases)
+        temple_docs = search_temples_by_location(location_filter)
+        temple_names = [d.get("name") or d.get("templeName") for d in temple_docs]
+        filtered = []
+        for record in records:
+            fields = " ".join(str(record.get(k, "")) for k in
+                              ("location", "state", "city", "address", "temple", "templeName", "destination" )).lower()
+            if any(alias in fields for alias in aliases) or any(
+                name and _doc_matches_temple(record, name) for name in temple_names
+            ):
+                filtered.append(record)
+        return filtered
+
+    # Detect a destination in the current message; otherwise continue the destination
+    # selected immediately after a state-wise temple list.
+    temple_doc = _find_named_temple(user_input, db)
+    context_temple = ""
+    if temple_doc:
+        context_temple = _doc_title(temple_doc) or str(
+            _service_field(temple_doc, "temple", "templeName", "destination") or ""
+        )
+        if context_temple:
+            previous_temple = str(st.session_state.get("last_temple") or "")
+            current_booking_type = str((st.session_state.get("booking_data") or {}).get("type") or "").lower()
+            if (previous_temple.lower() != context_temple.lower()
+                    or current_booking_type == "pandit booking"):
+                st.session_state.booking_data = {}
+                st.session_state.service_options = []
+                st.session_state.selected_service_record = None
+                st.session_state.selected_astro_pandit = None
+                st.session_state.selected_astro_pandit_type = None
+                st.session_state.pandit_booking_purpose = ""
+            st.session_state.last_temple = context_temple
+            st.session_state.service_context = context_temple
+            # Preserve the distinctive part of the name the customer selected.
+            # This handles catalogue aliases such as "Somnath" vs "Somnath Mahadev Temple".
+            name_tokens = _temple_identity_tokens(context_temple)
+            query_tokens = set(_temple_identity_tokens(user_input))
+            matched_tokens = [token for token in name_tokens if token in query_tokens]
+            st.session_state.last_temple_match = " ".join(matched_tokens) or context_temple
+    elif st.session_state.get("pending_intent") in ("await_service_category", "service_select"):
+        context_temple = str(st.session_state.get("last_temple") or st.session_state.get("service_context") or "")
+        if context_temple:
+            temple_doc = _find_named_temple(context_temple, db) or {"name": context_temple}
+    context_temple_match = str(st.session_state.get("last_temple_match") or context_temple or "")
+
+    # A new category choice invalidates any options from the previous category,
+    # while preserving the selected temple so visitors can switch freely.
+    if category in {"pujas", "chadhavas", "prasadams", "darshans", "aartis", "yatra"}:
+        st.session_state.service_options = []
+        st.session_state.selected_service_record = None
+        previous_service = st.session_state.get("booking_data") or {}
+        if previous_service.get("service_category") and previous_service.get("service_category") != category:
+            st.session_state.booking_data = {}
+        if context_temple:
+            st.session_state.pending_intent = "await_service_category"
+
+    # A destination by itself should ask which service the visitor wants; do not dump
+    # the temple profile and every service category at this stage.
+    if temple_doc and not requested_categories and category in (None, "temples"):
+        temple_name = context_temple or _doc_title(temple_doc)
+        st.session_state.last_temple = temple_name
+        st.session_state.service_context = temple_name
+        details_cues = ("detail", "about", "history", "timing", "schedule", "significance", "information", "jankari", "itihas", "kahan", "where is", "who is")
+        if any(cue in low for cue in details_cues):
+            st.session_state.pending_intent = "await_service_category"
+            return _temple_detail_answer(temple_doc, lang)
+        st.session_state.pending_intent = "await_service_category"
+        options_text = "Yatra, Darshan, Puja, Chadhava, Prasadam or Aarti"
+        return (f"🙏 **{temple_name}**\n\nWhich service would you like to explore: {options_text}?"
+                if lang == "english" else
+                f"🙏 **{temple_name}**\n\nAap kaunsi service dekhna chahenge: Yatra, Darshan, Puja, Chadhava, Prasadam ya Aarti?")
+
+    # Multiple explicitly requested categories: show a compact combined list, scoped to temple.
+    if len(requested_categories) > 1:
+        options = []
+        for requested_category in requested_categories:
+            category_docs = _get_collection_docs(db, SERVICE_COLLECTIONS.get(requested_category, []), 1000)
+            if requested_category == "yatra":
+                category_docs = [d for d in category_docs if not _is_order_record(d) and _doc_title(d)]
+            else:
+                category_docs = [d for d in category_docs if d.get("isVisible", True) is not False]
+            category_docs = filter_by_location(category_docs)
+            if context_temple:
+                category_docs = [d for d in category_docs if _doc_matches_temple(d, context_temple_match or context_temple)]
+            options.extend({"category": requested_category, "doc": doc} for doc in category_docs)
+        if options:
+            return _store_service_options(options, lang, context=context_temple)
+        temple_record = temple_doc or (_find_named_temple(context_temple, db) if context_temple else None)
+        fallback_parts = []
+        for requested_category in requested_categories:
+            fallback = _temple_category_fallback(requested_category, temple_record, context_temple, lang)
+            if fallback:
+                fallback_parts.append(fallback)
+        if fallback_parts:
+            return "\n\n".join(fallback_parts)
+        return (f"I can help you explore these services at {context_temple or 'your selected destination'}. Which one would you like to start with?"
+                if lang == "english" else
+                f"{context_temple or 'Aapke selected mandir'} par in services ke liye main help kar sakta hoon. Aap kis service se shuru karna chahenge?")
+
+    # A single requested category: list only that category, optionally filtered by destination.
+    if category is None or category == "temples":
+        return None
     docs = _get_collection_docs(db, SERVICE_COLLECTIONS.get(category, []), 1000)
     if category == "yatra":
         docs = [d for d in docs if not _is_order_record(d) and _doc_title(d)]
     else:
         docs = [d for d in docs if d.get("isVisible", True) is not False]
-
-    if category == "yatra" and not docs:
-        if lang == "english":
-            return ("I can help you explore Naman Darshan Yatra options. Current package details are not available to verify here, "
-                    "so I won't guess package names, prices or itineraries. Please view the official Yatra page: https://namandarshan.com/yatra "
-                    f"or contact our team at {SALES_WHATSAPP}.")
-        return ("Main Naman Darshan Yatra options mein help kar sakta hoon. Current package details yahan verify nahi ho pa rahi hain, "
-                "isliye main package name, price ya itinerary guess nahi karunga. Official page dekhiye: https://namandarshan.com/yatra "
-                f"ya team se contact karein: {SALES_WHATSAPP}.")
-
+    docs = filter_by_location(docs)
+    if context_temple:
+        docs = [d for d in docs if _doc_matches_temple(d, context_temple_match or context_temple)
+                or _doc_is_general_temple_service(d)]
     if not docs:
-        return None
-
-    low = user_input.lower()
-    list_request = _is_list_request(user_input)
-    # If user asks a broad category list, list the available visible catalogue entries.
-    broad_category_query = list_request or any(x in low for x in [
-        "list of temple", "list of puja", "list of chadhava", "all temples", "all puja", "all packages",
-        "temple available", "puja available", "chadhava available"
-    ])
-    if broad_category_query:
-        location_terms = [t for t in re.findall(r"[a-z0-9]+", low)
-                          if t not in {"list", "of", "all", "available", "show", "give", "me", "the",
-                                       "temple", "temples", "mandir", "mandirs", "in", "for", "what",
-                                       "which", "are", "hai", "hain", "batao", "dikhao", "please"}]
-        if location_terms:
-            location_filtered = []
-            for doc in docs:
-                location_text = " ".join(str(doc.get(k, "")) for k in
-                                         ["location", "state", "address", "templeName", "city"]).lower()
-                if any(term in location_text for term in location_terms):
-                    location_filtered.append(doc)
-            if location_filtered:
-                docs = location_filtered
-        names = []
-        for doc in docs:
-            name = _doc_title(doc)
-            if name and name not in names:
-                location = doc.get("location") or doc.get("state") or doc.get("templeName")
-                names.append(f"• {name}" + (f" — {_clean_text(location, 100)}" if location else ""))
-        heading = {
-            "temples": "Available temples" if lang == "english" else "Available mandir",
-            "pujas": "Puja services available" if lang == "english" else "Available puja services",
-            "chadhavas": "Chadhava services available" if lang == "english" else "Available chadhava services",
-            "prasadams": "Prasadam services available" if lang == "english" else "Available prasadam services",
-            "darshans": "Darshan services available" if lang == "english" else "Available darshan services",
-            "aartis": "Aarti services available" if lang == "english" else "Available aarti services",
-            "yatra": "Yatra packages available" if lang == "english" else "Available yatra packages",
-        }.get(category, "Available services")
-        return f"🙏 {heading}\n\n" + "\n".join(names[:100]) + (
-            "\n\nWhich one would you like to know more about?" if lang == "english"
-            else "\n\nAap kis service ke baare mein detail chahenge?"
-        )
-
-    # Rank matching records by overlap against title, location, description and FAQ text.
-    tokens = [t for t in re.findall(r"[a-z0-9]+", low) if len(t) > 2]
-    stop = {"what","which","where","when","how","show","give","list","tell","about","details","detail",
-            "please","want","need","me","the","for","are","you","hai","hain","kya","kaise","batao","dikhao",
-            "mujhe","mere","mera","meri","chahiye","ke","ki","ka","mein","me","kaunse","konse","all","available"}
-    tokens = [t for t in tokens if t not in stop]
-    scored = []
-    for doc in docs:
-        haystack = _clean_text(doc, 6000).lower()
-        title = _doc_title(doc).lower()
-        score = sum(2 if token in title else 1 for token in tokens if token in haystack)
-        if score:
-            scored.append((score, doc))
-    scored.sort(key=lambda x: x[0], reverse=True)
-    if scored:
-        return _format_service_doc(category, scored[0][1], lang)
-    # For a single category question without an entity match, return a short verified catalogue list.
-    names = [_doc_title(d) for d in docs if _doc_title(d)]
-    if names:
-        label = category.title()
+        temple_record = temple_doc or _find_named_temple(context_temple, db) if context_temple else None
+        fallback = _temple_category_fallback(category, temple_record, context_temple, lang)
+        if fallback:
+            return fallback
+        label = {"pujas": "Puja", "chadhavas": "Chadhava", "prasadams": "Prasadam",
+                 "darshans": "Darshan", "aartis": "Aarti", "yatra": "Yatra"}.get(category, "service")
         if lang == "english":
-            return f"We currently have these {label} services available: " + ", ".join(names[:30]) + ". Which one would you like details about?"
-        return f"Hamare paas ye {label} available hain: " + ", ".join(names[:30]) + ". Aap kiske details chahenge?"
-    return None
+            return (f"I can help you with {label} at {context_temple or 'your selected destination'}. "
+                    "Tell me what you would like to know or request, and I will guide you.")
+        return (f"{context_temple or 'Aapke selected mandir'} ke liye {label} mein main help kar sakta hoon. "
+                "Aap batayein aapko kya jankari ya kis tarah ki request chahiye.")
 
+    options = [{"category": category, "doc": doc} for doc in docs]
+    # If only one matching option exists, show its concise details directly.
+    if len(options) == 1:
+        item = options[0]
+        doc = item["doc"]
+        title = _doc_title(doc) or _clean_text(_service_field(doc, "type", "serviceName"), 160) or "Service"
+        temple = _service_field(doc, "temple", "templeName", "destination") or context_temple
+        booking_data = dict(st.session_state.get("booking_data") or {})
+        booking_data.update({
+            "service_category": category,
+            "selected_service": title,
+            "selected_temple": str(temple or ""),
+            "service_details": _clean_text(_service_field(doc, "description", "about", "details"), 180),
+            "type": {"pujas": "Puja Booking", "chadhavas": "Chadhava Booking", "prasadams": "Prasadam Booking",
+                     "darshans": "Darshan Booking", "aartis": "Aarti Booking", "yatra": "Yatra Booking"}.get(category, "Service Booking")
+        })
+        st.session_state.booking_data = booking_data
+        st.session_state.selected_service_record = doc
+        st.session_state.pending_intent = "await_service_category" if context_temple else ""
+        detail = _format_service_doc(category, doc, lang, include_prompt=False)
+        return detail + ("\n\nWould you like to book this service?" if lang == "english"
+                         else "\n\nKya aap is service ki booking karna chahenge?")
+
+    return _store_service_options(options, lang, context=context_temple)
 
 def get_pandit_answer(pending_q, lang):
 
@@ -1136,11 +1617,8 @@ def booking_reply(pending_q, lang):
         first_part
         and not re.search(r'\d', first_part)
         and first_part.lower() not in [
-            "book",
-            "yatra",
-            "puja",
-            "darshan",
-            "kundali"
+            "book", "yes", "haan", "ha", "ok", "okay", "sure", "confirm",
+            "book this", "yatra", "puja", "darshan", "kundali", "pandit"
         ]
     ):
 
@@ -1164,17 +1642,29 @@ def booking_reply(pending_q, lang):
 
     # Carry forward the selected astrology expert when the user books that expert.
     selected_expert = st.session_state.get("selected_astro_pandit")
-    if selected_expert and (
-        any(term in low for term in ["expert", "pandit", "astrologer", "consultation", "consult", "book this", "book him", "book her"])
-        or ("book" in low and not any(term in low for term in ["puja", "pooja", "chadhava", "prasad", "darshan", "yatra"]))
-    ):
+    booking_type_now = str(d.get("type") or "").lower()
+    is_expert_booking = (
+        booking_type_now == "pandit booking"
+        or "astro" in booking_type_now
+        or "kundali" in booking_type_now
+        or "kundli" in booking_type_now
+        or (not booking_type_now and bool(selected_expert))
+    )
+    if selected_expert and is_expert_booking:
         d["selected_expert"] = selected_expert
+
+    # Preserve the exact catalogue selection across the booking conversation.
+    if d.get("selected_service") and d.get("selected_temple"):
+        d.setdefault("service_category", _service_category(d.get("type", "")) or d.get("service_category"))
 
     # Booking Type
     if "type" not in d:
 
-        if ("pandit" in low or "expert" in low or "astrologer" in low or "consultation" in low
-                or (d.get("selected_expert") and "book" in low)):
+        expert_flow_type = st.session_state.get("selected_astro_pandit_type")
+        if expert_flow_type == "pandit" or (expert_flow_type is None and "pandit" in low):
+            d["type"] = "Pandit Booking"
+
+        elif expert_flow_type == "astro" or d.get("selected_expert") or "expert" in low or "astrologer" in low or "consultation" in low:
             d["type"] = "Astrology Consultation"
 
         elif "puja" in low:
@@ -1251,13 +1741,17 @@ def booking_reply(pending_q, lang):
 
 Service:
 {d.get('type')}
-{("Selected Expert: " + d.get("selected_expert")) if d.get("selected_expert") else ""}
+{("Selected Temple/Destination: " + d.get("selected_temple")) if d.get("selected_temple") else ""}
+{("Selected Service: " + d.get("selected_service")) if d.get("selected_service") else ""}
+{("Service Details: " + d.get("service_details")) if d.get("service_details") else ""}
+{("Selected Expert: " + d.get("selected_expert")) if d.get("selected_expert") and any(term in str(d.get("type") or "").lower() for term in ("astro", "kundali", "kundli", "pandit")) else ""}
 
 Naam:
 {d.get('name')}
 
 Date:
 {d.get('date')}
+
 
 Mobile:
 {d.get('phone')}
@@ -1279,13 +1773,17 @@ https://wa.me/919311973199
 
 Service:
 {d.get('type')}
-{("Selected Expert: " + d.get("selected_expert")) if d.get("selected_expert") else ""}
+{("Selected Temple/Destination: " + d.get("selected_temple")) if d.get("selected_temple") else ""}
+{("Selected Service: " + d.get("selected_service")) if d.get("selected_service") else ""}
+{("Service Details: " + d.get("service_details")) if d.get("service_details") else ""}
+{("Selected Expert: " + d.get("selected_expert")) if d.get("selected_expert") and any(term in str(d.get("type") or "").lower() for term in ("astro", "kundali", "kundli", "pandit")) else ""}
 
 Name:
 {d.get('name')}
 
 Date:
 {d.get('date')}
+
 
 Mobile:
 {d.get('phone')}
@@ -1351,6 +1849,8 @@ def build_messages_html(messages):
                     .replace('>', '&gt;')
                     .replace('\n', '<br>')
                 )
+                # Convert Markdown **bold** markers into real bold HTML in the chat bubble.
+                content = re.sub(r'\*\*(.+?)\*\*', r'<strong style="font-weight:800;color:#7A3E12;">\1</strong>', content)
             parts.append(f"""
 <div class="bot-row">
   <div class="bot-av">
@@ -2224,6 +2724,8 @@ if st.session_state.get("pending_query"):
     # English -> English ONLY, Hinglish -> Hinglish ONLY
     # ---------------------------------------------------
     lang = detect_language(pending_q)
+    if low.strip().isdigit() and st.session_state.get("pending_intent") in ("service_select", "pandit_select", "astro_select"):
+        lang = st.session_state.get("user_lang") or lang
     st.session_state.user_lang = lang
     # Only English and Roman-script Hinglish are used for customer-facing replies.
 
@@ -2328,12 +2830,21 @@ _LOCATION_ALIASES = {
 def get_location_catalog_answer(user_input, lang):
     """Return verified destinations from the connected temple catalogue for a named state."""
     low = user_input.lower()
+    # If this is a specific temple selected from a previous state-wise list,
+    # let the temple/service flow handle it instead of treating it as a city search.
+    db = get_db()
+    if db is not None and _find_named_temple(user_input, db):
+        return None
     location = None
     for state, aliases in _LOCATION_ALIASES.items():
         if any(re.search(r"\b" + re.escape(alias) + r"\b", low) for alias in aliases):
             location = state
             break
     if not location:
+        return None
+    # If a service category is explicitly requested, let the service catalogue
+    # answer it instead of returning a state-wide temple list.
+    if _service_categories_requested(user_input):
         return None
 
     cues = ("temple", "mandir", "destination", "yatra", "darshan", "pilgrimage",
@@ -2604,6 +3115,8 @@ if st.session_state.get("pending_query"):
 
     low = pending_q.lower()
     lang = detect_language(pending_q)
+    if low.strip().isdigit() and st.session_state.get("pending_intent") in ("service_select", "pandit_select", "astro_select"):
+        lang = st.session_state.get("user_lang") or lang
 
     history = []
     msgs = st.session_state.messages[-8:-2]
@@ -2683,12 +3196,44 @@ if st.session_state.get("pending_query"):
         st.session_state.pending_intent = ""
 
     # ============================
+    # PANDIT BOOKING: ASK PURPOSE FIRST, THEN SHOW FOUR PANDITS
+    # ============================
+    elif st.session_state.get("pending_intent") == "await_pandit_purpose":
+        st.session_state.pandit_booking_purpose = _extract_pandit_purpose(pending_q) or pending_q.strip()
+        response = _format_ritual_pandit_list(pending_q, lang)
+        st.session_state.pending_intent = "pandit_select"
+
+    elif _is_pandit_booking_request(pending_q):
+        st.session_state.selected_astro_pandit = None
+        st.session_state.selected_astro_pandit_type = None
+        st.session_state.booking_data = {}
+        purpose = _extract_pandit_purpose(pending_q)
+        if purpose and purpose.lower() not in {"pandit booking", "booking"}:
+            st.session_state.pandit_booking_purpose = purpose
+            response = _format_ritual_pandit_list(pending_q, lang)
+            st.session_state.pending_intent = "pandit_select"
+        else:
+            st.session_state.pending_intent = "await_pandit_purpose"
+            response = ("🙏 What is the purpose for which you need a Pandit?\n\n"
+                        "For example: Griha Pravesh, Satyanarayan Katha, Rudrabhishek, Navgraha Puja or Wedding Rituals."
+                        if lang == "english" else
+                        "🙏 Aapko kis purpose ke liye Pandit ji chahiye?\n\n"
+                        "Jaise: Griha Pravesh, Satyanarayan Katha, Rudrabhishek, Navgraha Puja ya Wedding Rituals.")
+
+    # ============================
     # ASTRO EXPERT SELECTION
     # ============================
-    elif (st.session_state.get("pending_intent") == "astro_select"
+    elif (st.session_state.get("pending_intent") in ("astro_select", "pandit_select")
           and not any(term in low for term in
-                      ("gruh shanti", "grih shanti", "griha shanti", "grah shanti", "graha shanti", "गृह शांति", "ग्रह शांति"))):
+                      ("gruh shanti", "grih shanti", "griha shanti", "grah shanti", "graha shanti", "गृह शांति", "ग्रह शांति", "numerology", "numerologist", "ank jyotish", "ank shastra"))):
         response = handle_astro_selection(pending_q, lang)
+
+    # ============================
+    # NUMEROLOGY: MATCHED ASTRO EXPERT SHORTLIST
+    # ============================
+    elif any(w in low for w in ["numerology", "numerologist", "ank jyotish", "ank shastra"]):
+        response = _format_astro_pandit_list(lang, purpose="numerology", limit=2)
+        st.session_state.pending_intent = "astro_select"
 
     # ============================
     # KUNDALI / ASTROLOGY: EXPERT HANDOFF ONLY
@@ -2699,11 +3244,9 @@ if st.session_state.get("pending_query"):
     # ============================
     # RITUAL PANDIT SEARCH (e.g. Gruh/Griha Shanti)
     # ============================
-    elif any(role_word in low for role_word in ("pandit", "priest", "purohit", "पंडित", "पुरोहित")) and any(
-        term in low for term in ("gruh shanti", "grih shanti", "griha shanti", "grah shanti", "graha shanti", "गृह शांति", "ग्रह शांति")
-    ):
+    elif any(role_word in low for role_word in ("pandit", "priest", "purohit", "पंडित", "पुरोहित")) and _extract_pandit_purpose(pending_q):
         response = _format_ritual_pandit_list(pending_q, lang)
-        st.session_state.pending_intent = "astro_select"
+        st.session_state.pending_intent = "pandit_select"
 
     # ============================
     # USER ASKS FOR PANDIT / ASTRO EXPERT LIST
@@ -2711,7 +3254,56 @@ if st.session_state.get("pending_query"):
     elif (any(w in low for w in ["pandit list", "list of pandit", "astrologer list", "list of astrologer", "pandit dikhao", "pandit batao", "expert list", "पंडित सूची", "पंडित दिखाओ"])
           or (any(role_word in low for role_word in ("pandit", "पंडित")) and "book" not in low and "booking" not in low)) :
         response = _format_ritual_pandit_list(pending_q, lang)
-        st.session_state.pending_intent = "astro_select"
+        st.session_state.pending_intent = "pandit_select"
+
+    # ============================
+    # PANDIT BOOKING OFFER -> START THE SEPARATE PANDIT BOOKING FORM
+    # ============================
+    elif st.session_state.get("pending_intent") == "pandit_booking_offer" and (
+        low.strip() in {"yes", "yes please", "haan", "haan ji", "ha", "ok", "okay", "sure", "book", "book this", "book this pandit", "book him"}
+        or "book this pandit" in low or "book him" in low
+    ):
+        st.session_state.pending_intent = "booking"
+        response = booking_reply(pending_q, lang)
+
+    # ============================
+    # TEMPLE -> SERVICE CATEGORY CONTINUATION
+    # Handle a category reply directly against the selected temple context.
+    # This prevents an earlier Darshan/Yatra response from being reused when
+    # the visitor chooses a different category on the next message.
+    # ============================
+    elif (_service_category(low) in {"pujas", "chadhavas", "prasadams", "darshans", "aartis", "yatra"}
+          and (st.session_state.get("pending_intent") == "await_service_category"
+               or (st.session_state.get("pending_intent") == "service_select"
+                   and low.strip() in {"puja", "pujas", "pooja", "poojas", "yatra", "package", "packages",
+                                       "darshan", "darshans", "aarti", "aartis", "arti", "chadhava", "chadhavas",
+                                       "chadava", "prasad", "prasadam", "prasadams"}))):
+        response = database_service_answer(pending_q, lang)
+        if response is None:
+            selected_category = _service_category(low)
+            selected_temple = st.session_state.get("last_temple") or st.session_state.get("service_context") or "this destination"
+            category_label = {"pujas": "Puja", "chadhavas": "Chadhava", "prasadams": "Prasadam",
+                              "darshans": "Darshan", "aartis": "Aarti", "yatra": "Yatra"}.get(selected_category, "service")
+            response = (f"I can help with {category_label} at {selected_temple}. Tell me what you would like to know or request."
+                        if lang == "english" else
+                        f"{selected_temple} ke liye {category_label} mein main help kar sakta hoon. Aap apni jankari ya request batayein.")
+
+    # ============================
+    # SERVICE OPTION SELECTION
+    # ============================
+    elif st.session_state.get("pending_intent") == "service_select" and not any(
+        term in low for term in ("book", "booking", "confirm")
+    ) and (service_selection_response := _select_service_option(pending_q, lang)) is not None:
+        response = service_selection_response
+
+    # ============================
+    # USER ACCEPTS A SELECTED TEMPLE SERVICE BOOKING OFFER
+    # ============================
+    elif (st.session_state.get("pending_intent") == "await_service_category"
+          and (st.session_state.get("booking_data") or {}).get("selected_service")
+          and low.strip() in {"haan", "haan ji", "ha", "yes", "yes please", "ok", "okay", "sure", "book it"}):
+        st.session_state.pending_intent = "booking"
+        response = booking_reply(pending_q, lang)
 
     # ============================
     # BOOKING CONFIRMATION
@@ -2720,34 +3312,69 @@ if st.session_state.get("pending_query"):
         if st.session_state.get("pending_booking"):
             final_d = st.session_state.pending_booking
             try:
-                save_lead(get_db(), "booking_leads", {
+                booking_type = str(final_d.get("type") or "").lower()
+                is_pandit_booking = booking_type == "pandit booking"
+                is_astro_booking = any(term in booking_type for term in ("astro", "kundali", "kundli", "pandit"))
+                booking_record = {
                     "type": final_d.get("type"),
-                    "selected_expert": final_d.get("selected_expert"),
+                    "service_category": final_d.get("service_category"),
+                    "selected_service": final_d.get("selected_service"),
+                    "service_details": final_d.get("service_details"),
                     "name": final_d.get("name"),
                     "phone": final_d.get("phone"),
-                    "date": final_d.get("date"),
-                    "time": fmt_time()
-                })
+                    "date": final_d.get("date")
+                }
+                if final_d.get("selected_temple"):
+                    booking_record["selected_temple"] = final_d.get("selected_temple")
+                if is_astro_booking and final_d.get("selected_expert"):
+                    booking_record["selected_expert"] = final_d.get("selected_expert")
+                save_lead(get_db(), "booking_leads", booking_record)
             except Exception:
                 pass
             st.session_state.pending_booking = {}
             st.session_state.booking_data = {}
             st.session_state.pending_intent = ""
             st.session_state.last_temple = ""
+            st.session_state.selected_astro_pandit = None
+            st.session_state.selected_astro_pandit_type = None
+            st.session_state.pandit_booking_purpose = ""
             if lang == "english":
-                response = (f"✅ Booking request confirmed\n\nService: {final_d.get('type')}\n"
-                            f"Selected expert: {final_d.get('selected_expert', 'N/A')}\n"
-                            f"Name: {final_d.get('name')}\nDate: {final_d.get('date')}\n"
-                            f"Mobile: {final_d.get('phone')}\n\n"
-                            "Our team will coordinate the next steps. For assistance, contact:\n"
-                            f"{SALES_WHATSAPP}")
+                if is_pandit_booking:
+                    response = (f"✅ Pandit booking request confirmed\n\n"
+                                f"Service: Pandit Booking\nPurpose: {final_d.get('selected_service', 'Pandit service')}\n"
+                                f"Selected Pandit: {final_d.get('selected_expert', 'To be assigned')}\n"
+                                f"Name: {final_d.get('name')}\nDate: {final_d.get('date')}\n"
+                                f"Mobile: {final_d.get('phone')}\n\n"
+                                "Our team will coordinate the next steps. For assistance, contact:\n"
+                                f"{SALES_WHATSAPP}")
+                else:
+                    response = (f"✅ Booking request confirmed\n\nService: {final_d.get('type')}\n"
+                                + (f"Temple/Destination: {final_d.get('selected_temple')}\n" if final_d.get("selected_temple") else "")
+                                + (f"Selected service: {final_d.get('selected_service')}\n" if final_d.get("selected_service") else "")
+                                + (f"Service details: {final_d.get('service_details')}\n" if final_d.get("service_details") else "")
+                                + (f"Selected expert: {final_d.get('selected_expert')}\n" if final_d.get("selected_expert") and "astro" in booking_type else "")
+                                + f"Name: {final_d.get('name')}\nDate: {final_d.get('date')}\n"
+                                f"Mobile: {final_d.get('phone')}\n\n"
+                                "Our team will coordinate the next steps. For assistance, contact:\n"
+                                f"{SALES_WHATSAPP}")
             else:
-                response = (f"✅ Booking request confirm ho gayi\n\nService: {final_d.get('type')}\n"
-                            f"Chune hue Pandit ji: {final_d.get('selected_expert', 'N/A')}\n"
-                            f"Naam: {final_d.get('name')}\nDate: {final_d.get('date')}\n"
-                            f"Mobile: {final_d.get('phone')}\n\n"
-                            "Hamari team aage ki process ke liye aapse coordinate karegi. Help ke liye:\n"
-                            f"{SALES_WHATSAPP}")
+                if is_pandit_booking:
+                    response = (f"✅ Pandit booking request confirm ho gayi\n\n"
+                                f"Service: Pandit Booking\nPurpose: {final_d.get('selected_service', 'Pandit service')}\n"
+                                f"Chune hue Pandit ji: {final_d.get('selected_expert', 'Assign kiye jayenge')}\n"
+                                f"Naam: {final_d.get('name')}\nDate: {final_d.get('date')}\n"
+                                f"Mobile: {final_d.get('phone')}\n\n"
+                                "Hamari team aage ki process ke liye aapse coordinate karegi. Help ke liye:\n"
+                                f"{SALES_WHATSAPP}")
+                else:
+                    response = (f"✅ Booking request confirm ho gayi\n\nService: {final_d.get('type')}\n"
+                                + (f"Mandir/Destination: {final_d.get('selected_temple')}\n" if final_d.get("selected_temple") else "")
+                                + (f"Selected service: {final_d.get('selected_service')}\n" if final_d.get("selected_service") else "")
+                                + (f"Service details: {final_d.get('service_details')}\n" if final_d.get("service_details") else "")
+                                + f"Naam: {final_d.get('name')}\nDate: {final_d.get('date')}\n"
+                                f"Mobile: {final_d.get('phone')}\n\n"
+                                "Hamari team aage ki process ke liye aapse coordinate karegi. Help ke liye:\n"
+                                f"{SALES_WHATSAPP}")
         else:
             response = "Please share the service you want to book first." if lang == "english" else "Pehle batayein aap kaunsi service book karna chahte hain."
 
@@ -2768,12 +3395,23 @@ if st.session_state.get("pending_query"):
                 response = ("Please share your Name, Date and Mobile Number."
                             if lang == "english" else "Apna Naam, Date aur Mobile Number bhejiye.")
         elif explicit_booking:
-            st.session_state.pending_intent = "booking"
-            try:
-                response = booking_reply(pending_q, lang)
-            except Exception:
-                response = ("Please share your Name, Date and Mobile Number."
-                            if lang == "english" else "Booking ke liye Naam, Date aur Mobile Number bhejiye.")
+            current_booking = dict(st.session_state.get("booking_data") or {})
+            is_astro_booking = bool(st.session_state.get("selected_astro_pandit")) and any(
+                term in low for term in ("expert", "pandit", "astrologer", "consultation", "book this")
+            )
+            if not current_booking.get("selected_service") and not is_astro_booking:
+                # Show verified choices first; do not start collecting personal details for an unselected service.
+                response = database_service_answer(pending_q, lang)
+                if response is None:
+                    response = ("Please first tell me which temple and service you want to book. I will show the available options."
+                                if lang == "english" else "Booking se pehle mandir aur service batayein. Main available options dikha dunga.")
+            else:
+                st.session_state.pending_intent = "booking"
+                try:
+                    response = booking_reply(pending_q, lang)
+                except Exception:
+                    response = ("Please share your Name, Date and Mobile Number."
+                                if lang == "english" else "Booking ke liye Naam, Date aur Mobile Number bhejiye.")
         else:
             response = get_location_catalog_answer(pending_q, lang)
             if response is None:
