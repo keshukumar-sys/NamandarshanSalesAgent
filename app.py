@@ -57,6 +57,13 @@ if "user_lang" not in st.session_state:
     st.session_state.user_lang = None
 if "submitted_val" not in st.session_state:
     st.session_state.submitted_val = None
+# Service conversation context (safe defaults for fresh Streamlit sessions).
+for _key, _default in {
+    "pending_intent": "", "last_temple": "", "last_temple_match": "",
+    "service_context": "", "service_options": [], "selected_service_record": None,
+}.items():
+    if _key not in st.session_state:
+        st.session_state[_key] = _default
 # CHANGE 1 - Notebook
 if "user_memory" not in st.session_state:
     st.session_state.user_memory = {
@@ -964,7 +971,7 @@ def _service_category(text):
     low = str(text or "").lower()
     if any(w in low for w in ["chadhava", "chadava", "offering"]):
         return "chadhavas"
-    if any(w in low for w in ["prasad", "prasadam"]):
+    if any(w in low for w in ["prasad", "prasadam", "laddu", "ladoo", "laddoo", "peda", "panchamrit", "panchamirtham"]):
         return "prasadams"
     if any(w in low for w in ["puja", "pooja", "ritual", "abhishek", "havan"]):
         return "pujas"
@@ -980,7 +987,7 @@ def _service_category(text):
 
 def _is_list_request(text):
     low = text.lower()
-    return (any(w in low for w in ["list", "all", "available", "show", "batao", "dikhao", "kaunse", "konse", "what do you have", "options"])
+    return (any(w in low for w in ["list", "all", "available", "show", "batao", "dikhao", "kaunse", "konse", "what do you have", "options", "anything else", "other", "aur kya", "kya kya"])
             or bool(re.search(r"\b(in|of)\s+[a-z]", low)))
 
 
@@ -989,7 +996,7 @@ def _service_categories_requested(text):
     patterns = {
         "pujas": r"\b(puja|pujas|pooja|poojas|ritual)\b",
         "chadhavas": r"\b(chadhava|chadhavas|chadava|offering|offerings)\b",
-        "prasadams": r"\b(prasad|prasadam|prasadams)\b",
+        "prasadams": r"\b(prasad|prasadam|prasadams|laddu|ladoo|laddoo|peda|panchamrit|panchamirtham)\b",
         "darshans": r"\b(darshan|darshans)\b",
         "aartis": r"\b(aarti|aartis|arti)\b",
         "yatra": r"\b(yatra|packages?|tour|pilgrimage)\b",
@@ -1189,7 +1196,9 @@ def _temple_identity_tokens(value):
     ignored = {"temple", "temples", "mandir", "mandirs", "shri", "sri", "the", "ji", "at", "of",
                "i", "want", "need", "show", "tell", "me", "about", "please", "which", "what",
                "service", "puja", "pooja", "yatra", "darshan", "chadhava", "chadava",
-               "prasad", "prasadam", "aarti", "arti", "list", "options", "available", "in", "for"}
+               "prasad", "prasadam", "laddu", "ladoo", "laddoo", "sweet", "sweets", "famous",
+               "other", "any", "do", "have", "like", "or", "something", "aarti", "arti",
+               "list", "options", "available", "in", "for"}
     return [token for token in re.findall(r"[a-z0-9]+", str(value or "").lower())
             if token not in ignored]
 
@@ -1358,14 +1367,14 @@ def _select_service_option(user_input, lang):
 
 
 def database_service_answer(user_input, lang):
-    """Show only the requested service category, scoped to a selected destination when present."""
+    """Answer from the connected service records, preserving destination and service context."""
     db = get_db()
-    if db is None:
-        return None
-
     requested_categories = _service_categories_requested(user_input)
     category = _service_category(user_input)
     low = user_input.lower()
+
+    if db is None:
+        return None
     location_filter = None
     for location_name, aliases in _LOCATION_ALIASES.items():
         if any(re.search(r"\b" + re.escape(alias) + r"\b", low) for alias in aliases):
@@ -1480,6 +1489,18 @@ def database_service_answer(user_input, lang):
     if category is None or category == "temples":
         return None
     docs = _get_collection_docs(db, SERVICE_COLLECTIONS.get(category, []), 1000)
+    # If the visitor names a specific item (e.g. Tirupati Balaji Laddu), rank matching
+    # catalogue records first instead of showing an unrelated generic category list.
+    product_terms = [term for term in ("laddu", "ladoo", "laddoo", "peda", "panchamrit", "panchamirtham")
+                     if re.search(r"\b" + re.escape(term) + r"\b", low)]
+    if product_terms and docs:
+        def _record_text(record):
+            return " ".join(str(record.get(key, "")) for key in
+                            ("name", "title", "displayName", "temple", "templeName", "destination",
+                             "description", "about", "details", "type", "serviceName")).lower()
+        matched_products = [doc for doc in docs if any(term in _record_text(doc) for term in product_terms)]
+        if matched_products:
+            docs = matched_products
     if category == "yatra":
         docs = [d for d in docs if not _is_order_record(d) and _doc_title(d)]
     else:
@@ -2879,11 +2900,27 @@ def get_location_catalog_answer(user_input, lang):
                 names.append(item)
 
     if not names:
-        if lang == "english":
-            return (f"I couldn't verify any listed temple destinations for {location.title()} in the current catalogue. "
-                    "Please share a nearby city or another destination, and I'll check the available options.")
-        return (f"Current catalogue mein {location.title()} ke liye koi listed mandir destination verify nahi ho paya. "
-                "Aap nearby city ya koi doosra destination batayein, main available options check karunga.")
+        # The service catalogue may contain destination names even when the temple
+        # profile collection has no matching location field. Reuse those records.
+        if db is not None:
+            seen = set()
+            for collection_names in SERVICE_COLLECTIONS.values():
+                for record in _get_collection_docs(db, collection_names, 1000):
+                    record_location = " ".join(str(record.get(key, "")) for key in
+                                                ("location", "state", "city", "address")).lower()
+                    destination_name = _service_field(record, "temple", "templeName", "destination")
+                    if destination_name and any(alias in record_location for alias in _LOCATION_ALIASES.get(location, (location,))):
+                        key = str(destination_name).strip().lower()
+                        if key and key not in seen:
+                            seen.add(key)
+                            names.append(f"• **{_clean_text(destination_name, 120)}** — {_clean_text(record_location, 100)}")
+        if not names:
+            # Ask a useful follow-up without telling the visitor that information is missing.
+            if lang == "english":
+                return (f"I can help you explore temples and services in {location.title()}. "
+                        "Which city or temple would you like to start with?")
+            return (f"{location.title()} ke temples aur services explore karne mein main help kar sakta hoon. "
+                    "Aap kis city ya mandir se shuru karna chahenge?")
 
     heading = (f"Verified destinations in {location.title()}" if lang == "english"
                else f"{location.title()} mein available destinations")
