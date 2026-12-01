@@ -5,36 +5,324 @@ import re
 import time
 from memory import save_memory
 
+# MongoDB-only service catalogue helpers (kept in app.py to avoid extra modules).
+import threading
+from typing import Any
 
-WEBSITE_SERVICES = {
-    "uttarakhand": [
-        "Badrinath",
-        "Kedarnath",
-        "Gangotri",
-        "Yamunotri"
-    ],
-
-    "uttar pradesh": [
-        "Ayodhya",
-        "Kashi Vishwanath",
-        "Prem Mandir",
-        "Banke Bihari"
-    ],
-
-    "maharashtra": [
-        "Shirdi Sai Baba",
-        "Trimbakeshwar",
-        "Siddhivinayak"
-    ],
-
-    "gujarat": [
-        "Somnath"
-    ],
-
-    "rajasthan": [
-        "Khatu Shyam Ji"
-    ]
+_CACHE_LOCK = threading.Lock()
+_MONGO_CACHE = {}
+_CACHE_TTL = 300
+CATEGORY_COLLECTIONS = {
+    "temples": ("temples", "temple"),
+    "pujas": ("pujas", "puja", "puja2"),
+    "chadhavas": ("chadhavas", "chadhava"),
+    "prasadams": ("prasadams", "prasadam"),
+    "darshans": ("darshans", "darshan"),
+    "aartis": ("aartis", "aarti"),
+    "yatra": ("Yatra_packages", "yatra_packages", "yatraPackages", "yatra_packages_catalog"),
 }
+
+CATEGORY_PATHS = {
+    "pujas": "pujas", "chadhavas": "chadhavas", "prasadams": "prasadams",
+    "darshans": "darshans", "aartis": "aartis", "yatra": "yatra",
+}
+
+CATEGORY_ALIASES = {
+    "chadhavas": ("chadhava", "chadava", "offering", "offerings"),
+    "prasadams": ("prasad", "prasadam", "laddu", "ladoo", "laddoo", "peda", "panchamrit"),
+    "pujas": ("puja", "pooja", "ritual", "abhishek", "havan"),
+    "aartis": ("aarti", "arti"),
+    "darshans": ("darshan",),
+    "yatra": ("yatra", "package", "tour", "pilgrimage"),
+}
+
+FIELD_GROUPS = {
+    "title": ("name", "title", "displayName", "display_name", "packageName",
+              "package_name", "serviceName", "service_name", "productName",
+              "product_name", "puja_name", "templeName", "temple_name"),
+    "destination": ("temple", "templeName", "temple_name", "temple_name_en",
+                    "destination", "destinationName", "destination_name",
+                    "shrine", "temple_slug", "templeSlug"),
+    "location": ("location", "city", "state", "address", "region", "place"),
+    "description": ("description", "about", "details", "longDescription",
+                    "long_description", "shortDescription", "short_description",
+                    "content", "summary", "excerpt", "inclusions", "features",
+                    "ingredients", "items_included", "significance", "benefits",
+                    "faq", "faqs"),
+    "url": ("url", "link", "permalink", "product_url", "service_url", "slug"),
+}
+
+STOP_WORDS = {
+    "temple", "temples", "mandir", "mandirs", "shri", "sri", "the", "ji",
+    "at", "of", "in", "for", "and", "to", "a", "an", "is", "are", "ka",
+    "ki", "ke", "mein", "me", "par", "wala", "wali", "please", "show",
+    "tell", "me", "about", "details", "detail", "information", "info",
+    "what", "which", "where", "when", "how", "need", "want", "give",
+    "available", "list", "options", "online", "booking", "book", "service",
+    "services", "prasadam", "prasad", "laddu", "ladoo", "laddoo", "puja",
+    "pooja", "chadhava", "chadava", "darshan", "aarti", "arti", "yatra",
+    "package", "packages", "timing", "timings", "time", "price", "cost", "fee",
+    "much", "does", "do", "can", "could", "should", "would", "help", "thanks",
+    "thank", "hello", "hi", "i", "we", "you", "your", "my", "our", "it",
+    "this", "that", "from", "by", "order", "explain", "more", "was", "were",
+    "on", "as", "be", "are", "is", "a", "an", "the", "to", "at", "and", "or",
+    "with", "if", "please", "tell", "show", "give", "need", "want", "available",
+    "ka", "ki", "ke", "hai", "hain", "mein", "me", "mujhe", "aap", "aapko",
+    "batao", "bataiye", "chahiye", "kya", "kahan", "kab", "konsa", "kaunsa",
+    "kaunse", "konse", "karna", "karni", "kar", "do",
+}
+
+def _plain(value: Any, limit: int = 7000) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        return " ".join(f"{k}: {_plain(v, 500)}" for k, v in list(value.items())[:30])
+    if isinstance(value, (list, tuple, set)):
+        return " ".join(_plain(v, 500) for v in list(value)[:40])
+    value = re.sub(r"<[^>]+>", " ", str(value))
+    return re.sub(r"\s+", " ", value).strip()[:limit]
+
+def tokens(value: Any) -> list[str]:
+    words = re.findall(r"[a-z0-9]+", _plain(value, 4000).lower())
+    return [w for w in words if w not in STOP_WORDS and len(w) > 1]
+
+def detect_category(query: str) -> str | None:
+    low = str(query or "").lower()
+    for category in ("chadhavas", "prasadams", "pujas", "aartis", "darshans", "yatra"):
+        if any(re.search(r"\b" + re.escape(word) + r"\b", low)
+               for word in CATEGORY_ALIASES[category]):
+            return category
+    return None
+
+def _get(doc: dict, *keys: str) -> Any:
+    for key in keys:
+        value = doc.get(key)
+        if value not in (None, "", [], {}):
+            return value
+    return ""
+
+def title_of(doc: dict) -> str:
+    return _plain(_get(doc, *FIELD_GROUPS["title"]), 240)
+
+def destination_of(doc: dict) -> str:
+    return _plain(_get(doc, *FIELD_GROUPS["destination"]), 240)
+
+def _is_order_record(doc: dict) -> bool:
+    if any(k in doc for k in ("payment", "totalAmount", "payment_status", "razorpay_payment_id")):
+        return True
+    return "items" in doc and not any(
+        k in doc for k in ("packageName", "package_name", "itinerary", "destination",
+                           "title", "temple_name", "templeName")
+    )
+
+def _load_collection(db, collection_name: str, limit: int = 1600) -> list[dict]:
+    key = (str(getattr(db, "name", "db")), collection_name)
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _MONGO_CACHE.get(key)
+        if cached and now < cached[0]:
+            return [dict(d) for d in cached[1]]
+    try:
+        docs = list(db[collection_name].find({}).limit(limit))
+    except Exception:
+        docs = []
+    docs = [dict(d) for d in docs if isinstance(d, dict)]
+    with _CACHE_LOCK:
+        _MONGO_CACHE[key] = (now + _CACHE_TTL, docs)
+    return [dict(d) for d in docs]
+
+def load_category_records(db, category: str, limit: int = 1600) -> list[dict]:
+    """Merge every compatible collection alias instead of stopping at the first one."""
+    if db is None:
+        return []
+    merged: list[dict] = []
+    seen = set()
+    for collection in CATEGORY_COLLECTIONS.get(category, ()):
+        for doc in _load_collection(db, collection, limit):
+            if category != "temples" and doc.get("isVisible", True) is False:
+                continue
+            if category == "yatra" and _is_order_record(doc):
+                continue
+            if not title_of(doc):
+                continue
+            key = (
+                title_of(doc).casefold(),
+                destination_of(doc).casefold(),
+                _plain(_get(doc, "slug", "temple_slug", "templeSlug"), 200).casefold(),
+            )
+            if key not in seen:
+                seen.add(key)
+                merged.append(doc)
+    return merged
+
+def _score_overlap(query_tokens: set[str], text: str) -> float:
+    if not query_tokens:
+        return 0.0
+    available = set(tokens(text))
+    if not available:
+        return 0.0
+    matched = query_tokens & available
+    return len(matched) / max(1, len(query_tokens))
+
+def _destination_text(doc: dict) -> str:
+    values = []
+    for group in ("destination", "title"):
+        for key in FIELD_GROUPS[group]:
+            if doc.get(key) not in (None, "", [], {}):
+                values.append(_plain(doc.get(key), 1500))
+    for key in ("aliases", "otherNames", "other_names", "synonyms", "localName",
+                "local_name", "deity", "temple_slug", "templeSlug"):
+        if doc.get(key) not in (None, "", [], {}):
+            values.append(_plain(doc.get(key), 1000))
+    description = _get(doc, *FIELD_GROUPS["description"])
+    if description:
+        values.append(_plain(description, 1200))
+    return " ".join(values)
+
+def _extract_public_destination(text: str, query_tokens: set[str]) -> str:
+    words = re.findall(r"[A-Za-z0-9]+", str(text or ""))
+    selected = []
+    seen = set()
+    for word in words:
+        key = word.lower()
+        if key in query_tokens and key not in seen:
+            seen.add(key)
+            selected.append(word)
+    return " ".join(selected).title()
+
+
+def resolve_destination(query: str, db=None) -> dict | None:
+    """Resolve a temple/destination using Mongo temple records and service records."""
+    query_tokens = set(tokens(query))
+    if not query_tokens:
+        return None
+    candidates: list[tuple[float, dict, str]] = []
+
+    # First search the canonical temple collection.
+    for doc in load_category_records(db, "temples"):
+        name = title_of(doc)
+        text = _destination_text(doc)
+        score = _score_overlap(query_tokens, text)
+        if score >= 0.50:
+            canonical = name or destination_of(doc)
+            candidates.append((score + 0.15, doc, canonical))
+
+    # Then search product/service records. Their titles often carry the public
+    # temple alias even when temple_name stores the formal deity/temple name.
+    for category in CATEGORY_PATHS:
+        for doc in load_category_records(db, category):
+            text = _destination_text(doc)
+            score = _score_overlap(query_tokens, text)
+            if score >= 0.50:
+                canonical = destination_of(doc) or title_of(doc)
+                candidates.append((score, doc, canonical))
+
+    if candidates:
+        candidates.sort(key=lambda item: (item[0], len(tokens(item[2]))), reverse=True)
+        score, doc, canonical = candidates[0]
+        # If the query matched a product title but not its temple field, keep the
+        # public destination phrase from the title rather than returning a product name.
+        explicit_destination = destination_of(doc)
+        if not explicit_destination:
+            canonical = _extract_public_destination(title_of(doc), query_tokens) or canonical
+        elif canonical and set(tokens(canonical)).isdisjoint(query_tokens):
+            canonical = _extract_public_destination(title_of(doc), query_tokens) or canonical
+        return {"name": canonical or _extract_public_destination(query, query_tokens),
+                "location": _plain(_get(doc, *FIELD_GROUPS["location"]), 240),
+                "record": doc, "source": "mongodb"}
+
+    return None
+
+
+def search_services(db, category: str, query: str = "", destination: str = "",
+                    list_request: bool = False, limit: int = 8) -> list[dict]:
+    """Return destination-specific Mongo records; official site is the fallback."""
+    records = load_category_records(db, category)
+    d_tokens = set(tokens(destination))
+    q_tokens = set(tokens(query))
+    product_tokens = {
+        word for word in ("laddu", "ladoo", "laddoo", "peda", "panchamrit",
+                           "panchamirtham", "pulihora", "khaja", "boondi")
+        if re.search(r"\b" + re.escape(word) + r"\b", str(query or "").lower())
+    }
+    ranked = []
+    for doc in records:
+        title = title_of(doc)
+        dest = destination_of(doc)
+        searchable = " ".join(
+            _plain(doc.get(k), 2500) for k in
+            ("name", "title", "displayName", "display_name", "packageName",
+             "package_name", "serviceName", "service_name", "productName",
+             "product_name", "temple", "templeName", "temple_name",
+             "destination", "destinationName", "destination_name", "temple_slug",
+             "templeSlug", "location", "city", "state", "address", "description",
+             "about", "details", "longDescription", "content", "ingredients",
+             "features", "inclusions", "slug", "url", "permalink")
+        ).lower()
+        available = set(tokens(searchable))
+        destination_score = (len(d_tokens & available) / len(d_tokens)) if d_tokens else 1.0
+        if d_tokens and destination_score < 0.50:
+            continue
+        product_score = sum(
+            1 for term in product_tokens
+            if re.search(r"\b" + re.escape(term) + r"\b", searchable.lower())
+        )
+        query_score = len(q_tokens & available) if q_tokens else 0
+        if product_tokens and product_score == 0:
+            continue
+        if q_tokens and query_score == 0:
+            continue
+        # Prefer records whose explicit destination field matches, then exact item terms.
+        explicit_dest = set(tokens(dest))
+        score = destination_score * 10 + product_score * 5 + query_score
+        if d_tokens and d_tokens.issubset(explicit_dest):
+            score += 5
+        ranked.append((score, doc))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    if ranked:
+        return [doc for _, doc in ranked[:limit]]
+    return []
+
+def find_selected_detail(record: dict, query: str) -> str | None:
+    """Find a selected service's answer for timing/price/ingredients/delivery follow-ups."""
+    low = str(query or "").lower()
+    cues = {
+        "timing": ("timing", "time", "hours", "open", "close", "kab", "samay", "schedule"),
+        "price": ("price", "cost", "fee", "amount", "rate", "kitna", "keemat"),
+        "ingredients": ("ingredient", "contains", "made of", "made from", "samagri", "kis se"),
+        "delivery": ("delivery", "shipping", "deliver", "pahunch", "bhej"),
+        "location": ("location", "address", "where", "kahan"),
+        "duration": ("duration", "how long", "kitna time"),
+    }
+    kind = next((key for key, words in cues.items() if any(w in low for w in words)), None)
+    if not kind:
+        return None
+    fields = {
+        "timing": ("timing", "darshan_timings", "templeTimings", "pujaTiming",
+                   "darshan_time", "schedule", "openingHours", "opening_hours"),
+        "price": ("price", "amount", "fee", "cost", "priceRange", "price_range"),
+        "ingredients": ("ingredients", "samagri", "contents", "items_included"),
+        "delivery": ("delivery", "delivery_info", "shipping", "fulfilment", "fulfillment"),
+        "location": ("location", "address", "city", "state"),
+        "duration": ("duration", "timeRequired", "time_required"),
+    }[kind]
+    value = _get(record, *fields)
+    if value:
+        return f"{kind.title()}: {_plain(value, 1000)}"
+    description = _plain(_get(record, "description", "details", "about", "content", "faqs"), 6500)
+    sentences = re.split(r"(?<=[.!?])\s+|(?<=\?)\s+", description)
+    matches = [sentence.strip() for sentence in sentences
+               if any(word in sentence.lower() for word in cues[kind])
+               and len(sentence.strip()) > 25]
+    if matches:
+        return " ".join(matches[:3])[:1000]
+    return (
+        "The current listing does not specify this detail. Our team can confirm it before you place an order."
+        if kind else None
+    )
+
+
+
 # ---------------------------------------------------
 # PAGE CONFIG
 # ---------------------------------------------------
@@ -61,6 +349,7 @@ if "submitted_val" not in st.session_state:
 for _key, _default in {
     "pending_intent": "", "last_temple": "", "last_temple_match": "",
     "service_context": "", "service_options": [], "selected_service_record": None,
+    "pending_service_category": "",
 }.items():
     if _key not in st.session_state:
         st.session_state[_key] = _default
@@ -428,17 +717,6 @@ def save_lead(db, collection, data):
         pass
     return False
 
-def get_website_answer(user_input, lang):
-          text = user_input.lower()
-          for state, temples in WEBSITE_SERVICES.items():
-              if state in text:
-                  temple_list = ", ".join(temples)
-                  if lang == "hinglish":
-                      return f"{state.title()} me hum ye {len(temples)} darshan karwate hai: {temple_list}. Aapko kaha jana hai? Destination final kar dijiye."
-                  else:
-                      return f"In {state.title()} we offer {len(temples)} darshans: {temple_list}. Which one would you like to visit?"
-          return None
-
 def get_lang(text):
     low = text.lower().strip()
 
@@ -486,33 +764,15 @@ def extract_booking_details(pending_q):
             d["city"] = city.title()
             break
 
-    # Known destination aliases plus the actual temple names stored in MongoDB.
-    destination_aliases = {
-        "char dham": "Char Dham", "chardham": "Char Dham",
-        "vaishno devi": "Vaishno Devi", "kashi": "Kashi Vishwanath",
-        "rameshwaram": "Rameshwaram",
-    }
-    for alias, canonical in destination_aliases.items():
-        if re.search(r"\b" + re.escape(alias) + r"\b", text_low):
-            d["destination"] = canonical
-            break
-
-    known = [
-        "gangotri", "yamunotri", "kedarnath", "badrinath", "uttarakhand",
-        "uttar pradesh", "maharashtra", "gujarat", "rajasthan", "madhya pradesh",
-        "tamil nadu", "west bengal", "odisha", "punjab", "kerala", "delhi",
-        "assam", "himachal pradesh", "bihar", "andhra pradesh", "telangana",
-        "karnataka", "jharkhand", "tirupati", "ayodhya", "vrindavan", "mathura",
-        "ujjain", "somnath", "dwarka", "rameshwaram", "shirdi", "trimbakeshwar",
-        "siddhivinayak", "grishneshwar", "bhimashankar", "omkareshwar",
-        "meenakshi", "puri", "jagannath", "kamakhya", "khatu shyam",
-        "naina devi", "golden temple", "pune", "mumbai", "nashik", "nagpur",
-        "varanasi", "haridwar", "rishikesh", "madurai", "tirupati"
-    ]
-    for dest in known:
-        if re.search(r"\b" + re.escape(dest) + r"\b", text_low):
-            d["destination"] = dest.title()
-            break
+    # Resolve destination names from the live Mongo catalogue/service records.
+    # No static temple-name list is maintained in the application.
+    try:
+        destination_words = _temple_identity_tokens(pending_q)
+        resolved = resolve_destination(pending_q, get_db()) if len(destination_words) >= 2 else None
+        if resolved and resolved.get("name"):
+            d["destination"] = str(resolved["name"])
+    except Exception as exc:
+        print(f"[app] Destination resolver skipped: {type(exc).__name__}")
 
     # Discover any other exact temple name from the connected catalogue once per session.
     try:
@@ -523,9 +783,9 @@ def extract_booking_details(pending_q):
                 for collection_name in ("temples", "temple"):
                     try:
                         for doc in db[collection_name].find(
-                            {}, {"name": 1, "templeName": 1, "_id": 0}
+                            {}, {"name": 1, "templeName": 1, "temple_name": 1, "_id": 0}
                         ).limit(1500):
-                            name = doc.get("name") or doc.get("templeName")
+                            name = doc.get("name") or doc.get("templeName") or doc.get("temple_name")
                             if name:
                                 catalog.append(str(name).strip())
                     except Exception:
@@ -946,7 +1206,12 @@ SERVICE_COLLECTIONS = {
 }
 
 def _doc_title(doc):
-    return str(doc.get("name") or doc.get("title") or doc.get("displayName") or doc.get("packageName") or doc.get("templeName") or "")
+    return str(
+        doc.get("name") or doc.get("title") or doc.get("displayName") or doc.get("display_name")
+        or doc.get("packageName") or doc.get("package_name") or doc.get("serviceName")
+        or doc.get("service_name") or doc.get("productName") or doc.get("product_name")
+        or doc.get("puja_name") or doc.get("templeName") or doc.get("temple_name") or ""
+    )
 
 def _clean_text(value, max_chars=900):
     if value is None:
@@ -1010,7 +1275,24 @@ def _is_order_record(doc):
     )
 
 def _service_field(doc, *keys):
+    # Mongo archives contain both camelCase and snake_case variants.
+    aliases = {
+        "temple": ("temple_name", "templeName", "destination", "destinationName", "destination_name"),
+        "templeName": ("temple_name", "temple", "destination"),
+        "temple_name": ("templeName", "temple", "destination"),
+        "destination": ("destinationName", "destination_name", "temple_name", "templeName", "temple"),
+        "description": ("longDescription", "long_description", "content", "summary", "excerpt"),
+        "details": ("longDescription", "long_description", "content", "summary"),
+        "price": ("amount", "fee", "cost", "priceRange", "price_range"),
+        "timing": ("darshan_timings", "templeTimings", "pujaTiming", "darshan_time", "schedule"),
+        "duration": ("timeRequired", "time_required"),
+        "url": ("permalink", "service_url", "product_url", "link"),
+    }
+    expanded = []
     for key in keys:
+        expanded.append(key)
+        expanded.extend(aliases.get(key, ()))
+    for key in expanded:
         value = doc.get(key)
         if value not in (None, "", [], {}):
             return value
@@ -1019,37 +1301,43 @@ def _service_field(doc, *keys):
 
 def _format_service_doc(category, doc, lang, include_prompt=True):
     title = _doc_title(doc) or _clean_text(_service_field(doc, "type", "serviceName"), 180) or "Service"
-    temple = _service_field(doc, "temple", "templeName", "destination")
-    location = _service_field(doc, "location", "state", "city")
-    description = _service_field(doc, "description", "about", "details", "longDescription")
-    duration = _service_field(doc, "duration", "timeRequired")
-    timing = _service_field(doc, "timing", "darshan_timings", "templeTimings", "pujaTiming")
+    temple = _service_field(doc, "temple", "templeName", "temple_name", "destination", "destinationName")
+    location = _service_field(doc, "location", "state", "city", "address")
+    description = _service_field(doc, "description", "about", "details", "longDescription", "content", "summary")
+    duration = _service_field(doc, "duration", "timeRequired", "time_required")
+    timing = _service_field(doc, "timing", "darshan_timings", "templeTimings", "pujaTiming", "darshan_time")
     price = _service_field(doc, "price", "amount", "fee", "entry_fee", "entryFee", "cost")
     label = {
         "temples": "Temple", "pujas": "Puja", "chadhavas": "Chadhava",
         "prasadams": "Prasadam", "darshans": "Darshan", "aartis": "Aarti", "yatra": "Yatra package"
     }.get(category, "Service")
-    parts = [f"🙏 {label}: {title}"]
+    parts = [f"🙏 **{label}: {title}**"]
     if temple and str(temple).strip().lower() != title.strip().lower():
-        parts.append(f"Temple/Destination: {_clean_text(temple, 160)}" if lang == "english" else f"Mandir/Destination: {_clean_text(temple, 160)}")
+        parts.append(f"Temple/Destination: {_clean_text(temple, 180)}")
     if location:
-        parts.append(f"Location: {_clean_text(location, 160)}" if lang == "english" else f"Location: {_clean_text(location, 160)}")
+        parts.append(f"Location: {_clean_text(location, 180)}")
     if duration:
-        parts.append(f"Duration: {_clean_text(duration, 160)}")
+        parts.append(f"Duration: {_clean_text(duration, 180)}")
     if timing:
-        parts.append(f"Timing: {_clean_text(timing, 200)}" if lang == "english" else f"Samay: {_clean_text(timing, 200)}")
+        parts.append(f"Timing: {_clean_text(timing, 220)}")
     if price != "":
-        parts.append(f"Price/Fee: {_clean_text(price, 100)}" if lang == "english" else f"Price/Fee: {_clean_text(price, 100)}")
+        parts.append(f"Price: {_clean_text(price, 140)}")
     if description:
-        parts.append(f"Details: {_clean_text(description, 180)}" if lang == "english" else f"Jankari: {_clean_text(description, 180)}")
-    if not any([temple, location, duration, timing, price, description]):
-        for key in ("benefits", "significance", "samagri", "features", "inclusions"):
-            value = doc.get(key)
-            if value:
-                parts.append(f"{key.title()}: {_clean_text(value, 250)}")
+        parts.append(f"Details: {_clean_text(description, 650)}")
+    for field, label_text in (
+        ("ingredients", "Ingredients"), ("items_included", "Included"),
+        ("inclusions", "Inclusions"), ("delivery_info", "Delivery"),
+        ("weight", "Weight"), ("significance", "Significance"),
+    ):
+        value = _service_field(doc, field)
+        if value:
+            parts.append(f"{label_text}: {_clean_text(value, 300)}")
+    url = _service_field(doc, "url", "permalink", "service_url", "product_url", "link")
+    if url:
+        parts.append(f"Official details: {url}")
     if include_prompt:
         parts.append("\nIf you want to proceed, say 'book this service'." if lang == "english"
-                     else "\nAgar aap is service ki booking karna chahte hain, 'book this service' likhein.")
+                     else "\nAgar aap booking karna chahte hain, 'book this service' likhein.")
     return "\n".join(parts)
 
 
@@ -1175,10 +1463,10 @@ def _temple_category_fallback(category, temple_doc, temple_name, lang):
              "chadhavas": "Chadhava", "prasadams": "Prasadam", "aartis": "Aarti"}.get(category, "Service")
     if lang == "english":
         body = "\n".join(f"• {item}" for item in snippets[:3])
-        prompt = "\n\nWould you like our team to help arrange this service?"
+        prompt = "\n\nWould you like to proceed with booking?"
     else:
         body = "\n".join(f"• {item}" for item in snippets[:3])
-        prompt = "\n\nKya aap is service ke liye booking request dena chahenge?"
+        prompt = "\n\nKya aap booking aage badhana chahenge?"
 
     booking_type = {"yatra": "Yatra Booking", "darshans": "Darshan Booking", "pujas": "Puja Booking",
                     "chadhavas": "Chadhava Booking", "prasadams": "Prasadam Booking", "aartis": "Aarti Booking"}.get(category, "Service Booking")
@@ -1189,6 +1477,11 @@ def _temple_category_fallback(category, temple_doc, temple_name, lang):
         "selected_temple": name,
         "service_details": " | ".join(snippets[:3]),
     }
+    # Keep the exact temple/service selection active so an affirmative reply
+    # starts collecting booking details instead of restarting destination lookup.
+    st.session_state.selected_service_record = None
+    st.session_state.pending_intent = "await_service_category"
+    st.session_state.pending_service_category = ""
     return f"🙏 **{label} at {name}**\n{body}{prompt}"
 
 def _temple_identity_tokens(value):
@@ -1198,7 +1491,12 @@ def _temple_identity_tokens(value):
                "service", "puja", "pooja", "yatra", "darshan", "chadhava", "chadava",
                "prasad", "prasadam", "laddu", "ladoo", "laddoo", "sweet", "sweets", "famous",
                "other", "any", "do", "have", "like", "or", "something", "aarti", "arti",
-               "list", "options", "available", "in", "for"}
+               "list", "options", "available", "in", "for", "timing", "timings",
+               "time", "price", "cost", "fee", "amount", "details", "detail",
+               "information", "info", "schedule", "when", "where", "how", "much",
+               "does", "can", "could", "would", "please", "need", "want", "help",
+               "book", "booking", "online", "delivery", "order", "from", "with",
+               "this", "that", "my", "your", "are", "was", "were"}
     return [token for token in re.findall(r"[a-z0-9]+", str(value or "").lower())
             if token not in ignored]
 
@@ -1217,21 +1515,27 @@ def _matches_temple_identity(candidate, requested):
 def _doc_matches_temple(doc, temple_name):
     if not temple_name:
         return False
-    # When an explicit temple/destination field exists, it is authoritative.
-    # Do not let a service title mentioning another temple override that field.
-    primary = [doc.get(k, "") for k in ("temple", "templeName", "destination")]
-    primary = [value for value in primary if value not in (None, "", [], {})]
-    if primary:
-        fields = primary + [doc.get(k, "") for k in ("location", "city", "state", "address")]
-    else:
-        # Some catalogue records embed the temple only in their title/name.
-        fields = [doc.get(k, "") for k in ("name", "title", "packageName", "location", "city", "state", "address")]
-    haystack = " ".join(str(value) for value in fields if value not in (None, "", [], {}))
-    return _matches_temple_identity(haystack, temple_name)
-
+    fields = []
+    for key in (
+        "temple", "templeName", "temple_name", "temple_name_en",
+        "destination", "destinationName", "destination_name", "temple_slug",
+        "templeSlug", "name", "title", "displayName", "packageName",
+        "serviceName", "productName", "location", "city", "state", "address",
+        "slug", "permalink", "url", "description", "about", "details",
+    ):
+        value = doc.get(key)
+        if value not in (None, "", [], {}):
+            fields.append(_clean_text(value, 2500))
+    haystack = " ".join(fields)
+    wanted = set(_temple_identity_tokens(temple_name))
+    available = set(_temple_identity_tokens(haystack))
+    if not wanted:
+        return False
+    return len(wanted & available) / len(wanted) >= 0.5
 
 def _doc_is_general_temple_service(doc):
-    explicit = [doc.get(k) for k in ("temple", "templeName", "destination")]
+    explicit = [doc.get(k) for k in ("temple", "templeName", "temple_name",
+                                      "destination", "destinationName", "destination_name")]
     if any(value not in (None, "", [], {}) for value in explicit):
         return False
     location = str(doc.get("location") or "").strip().lower()
@@ -1240,40 +1544,19 @@ def _doc_is_general_temple_service(doc):
 
 
 def _find_named_temple(user_input, db):
-    """Resolve only an explicitly named catalogue temple; generic 'temple' never matches."""
-    query_tokens = set(_temple_identity_tokens(user_input))
-    if not query_tokens:
+    """Resolve a named destination from Mongo catalogue records or official service pages."""
+    result = resolve_destination(user_input, db)
+    if not result or not result.get("name"):
         return None
-
-    try:
-        temples = _get_collection_docs(db, SERVICE_COLLECTIONS["temples"], 1000)
-    except Exception:
-        temples = []
-
-    matches = []
-    for temple in temples:
-        name = _doc_title(temple)
-        name_tokens = set(_temple_identity_tokens(name))
-        # The distinctive words of a catalogue temple must be present in the
-        # user's message. A one-word selection may also match a longer title.
-        if name and name_tokens and (name_tokens.issubset(query_tokens) or query_tokens.issubset(name_tokens)):
-            matches.append((len(name_tokens), len(name), temple))
-    if matches:
-        matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        return matches[0][2]
-
-    # Fallback only to explicit temple/destination fields in service records.
-    # Do not match on generic service title words or partial words.
-    for category, collections in SERVICE_COLLECTIONS.items():
-        if category == "temples":
-            continue
-        for doc in _get_collection_docs(db, collections, 1000):
-            temple = _service_field(doc, "temple", "templeName", "destination")
-            temple_tokens = set(_temple_identity_tokens(temple))
-            if temple and temple_tokens and (temple_tokens.issubset(query_tokens) or query_tokens.issubset(temple_tokens)):
-                return {"name": str(temple), "location": _service_field(doc, "location", "state", "city")}
-    return None
-
+    record = result.get("record") if isinstance(result.get("record"), dict) else {}
+    resolved_name = str(result.get("name") or "").strip()
+    return {
+        "name": resolved_name,
+        "location": result.get("location") or _service_field(record, "location", "city", "state"),
+        "description": _service_field(record, "description", "about", "details"),
+        "_source_record": record,
+        "_source": result.get("source", "mongodb"),
+    }
 
 def _store_service_options(options, lang, context=""):
     st.session_state.service_options = options
@@ -1283,16 +1566,16 @@ def _store_service_options(options, lang, context=""):
     st.session_state.selected_astro_pandit_type = None
     st.session_state.pandit_booking_purpose = ""
     st.session_state.pending_intent = "service_select"
-    st.session_state.service_context = context
+    st.session_state.service_context = context or st.session_state.get("last_temple", "")
     lines = []
     for i, item in enumerate(options[:5], 1):
         doc = item["doc"]
         category = item["category"]
         title = _doc_title(doc) or _clean_text(_service_field(doc, "type", "serviceName"), 120) or "Service"
-        duration = _service_field(doc, "duration", "timeRequired")
-        timing = _service_field(doc, "timing", "darshan_timings", "templeTimings", "pujaTiming")
+        duration = _service_field(doc, "duration", "timeRequired", "time_required")
+        timing = _service_field(doc, "timing", "darshan_timings", "templeTimings", "pujaTiming", "darshan_time")
         price = _service_field(doc, "price", "amount", "fee", "entry_fee", "entryFee", "cost")
-        desc = _service_field(doc, "description", "about", "details", "longDescription")
+        desc = _service_field(doc, "description", "about", "details", "longDescription", "content", "summary")
         category_label = {"pujas": "Puja", "chadhavas": "Chadhava", "prasadams": "Prasadam",
                           "darshans": "Darshan", "aartis": "Aarti", "yatra": "Yatra"}.get(category, "Service")
         details = [f"{i}. **{_clean_text(title, 120)}**", category_label]
@@ -1343,7 +1626,7 @@ def _select_service_option(user_input, lang):
     doc = selected["doc"]
     category = selected["category"]
     title = _doc_title(doc) or _clean_text(_service_field(doc, "type", "serviceName"), 160) or "Service"
-    temple = _service_field(doc, "temple", "templeName", "destination")
+    temple = _service_field(doc, "temple", "templeName", "temple_name", "destination", "destinationName")
     booking_data = dict(st.session_state.get("booking_data") or {})
     booking_data.update({
         "service_category": category,
@@ -1358,7 +1641,7 @@ def _select_service_option(user_input, lang):
     })
     st.session_state.booking_data = booking_data
     st.session_state.selected_service_record = doc
-    st.session_state.pending_intent = "await_service_category" if st.session_state.get("last_temple") else ""
+    st.session_state.pending_intent = "await_service_category"
     st.session_state.service_options = []
     detail = _format_service_doc(category, doc, lang, include_prompt=False)
     prompt = ("\n\nWould you like to book this selected service?" if lang == "english"
@@ -1367,185 +1650,264 @@ def _select_service_option(user_input, lang):
 
 
 def database_service_answer(user_input, lang):
-    """Answer from the connected service records, preserving destination and service context."""
+    """
+    Context-aware service resolver.
+    MongoDB is searched first; official Naman Darshan service pages are the fallback.
+    Destination and service can be supplied in either order and are retained between turns.
+    """
     db = get_db()
+    low = str(user_input or "").strip().lower()
     requested_categories = _service_categories_requested(user_input)
     category = _service_category(user_input)
-    low = user_input.lower()
 
-    if db is None:
-        return None
+    # A service-only first message stores the missing service type for the next turn.
+    pending_category = st.session_state.get("pending_service_category") or ""
+    if category in (None, "temples") and pending_category and st.session_state.get("pending_intent") == "await_destination_for_service":
+        # "Tirupati Balaji temple" is the destination answer, not a new request
+        # for the generic temple catalogue.
+        category = pending_category
+        requested_categories = [pending_category]
+
+    # Follow-up questions such as "timing", "price", or "delivery" refer to the
+    # service already selected. Never restart the generic service menu.
+    selected_record = st.session_state.get("selected_service_record")
+    if selected_record and not category:
+        detail = find_selected_detail(selected_record, user_input)
+        if detail:
+            return detail + (
+                "\n\nWould you like to book this service?" if lang == "english"
+                else "\n\nKya aap is service ki booking karna chahenge?"
+            )
+        if any(word in low for word in ("detail", "explain", "more", "information", "info", "include", "inclusions", "kya hai", "batao")):
+            selected_category = (st.session_state.get("booking_data") or {}).get("service_category") or "prasadams"
+            return _format_service_doc(selected_category, selected_record, lang, include_prompt=False) + (
+                "\n\nWould you like to book this service?" if lang == "english"
+                else "\n\nKya aap is service ki booking karna chahenge?"
+            )
+
+    # Detect a city/state filter for category list queries.
     location_filter = None
     for location_name, aliases in _LOCATION_ALIASES.items():
         if any(re.search(r"\b" + re.escape(alias) + r"\b", low) for alias in aliases):
             location_filter = location_name
             break
 
-    def filter_by_location(records):
-        if not location_filter:
-            return records
-        aliases = _LOCATION_ALIASES.get(location_filter, (location_filter,))
-        location_text = " ".join(aliases)
-        temple_docs = search_temples_by_location(location_filter)
-        temple_names = [d.get("name") or d.get("templeName") for d in temple_docs]
-        filtered = []
-        for record in records:
-            fields = " ".join(str(record.get(k, "")) for k in
-                              ("location", "state", "city", "address", "temple", "templeName", "destination" )).lower()
-            if any(alias in fields for alias in aliases) or any(
-                name and _doc_matches_temple(record, name) for name in temple_names
-            ):
-                filtered.append(record)
-        return filtered
-
-    # Detect a destination in the current message; otherwise continue the destination
-    # selected immediately after a state-wise temple list.
+    # Resolve a named destination in the current message. If the user is answering
+    # a destination question, accept a clear name even when the DB has no temple row.
     temple_doc = _find_named_temple(user_input, db)
     context_temple = ""
     if temple_doc:
-        context_temple = _doc_title(temple_doc) or str(
-            _service_field(temple_doc, "temple", "templeName", "destination") or ""
+        context_temple = str(temple_doc.get("name") or "").strip()
+    elif st.session_state.get("pending_intent") == "await_destination_for_service":
+        possible_name = " ".join(_temple_identity_tokens(user_input)).strip()
+        if possible_name and possible_name not in {"yes", "no", "ok", "okay", "sure", "book"}:
+            context_temple = possible_name.title()
+            temple_doc = {"name": context_temple, "location": location_filter or ""}
+    else:
+        context_temple = str(
+            st.session_state.get("last_temple")
+            or st.session_state.get("service_context") or ""
         )
         if context_temple:
-            previous_temple = str(st.session_state.get("last_temple") or "")
-            current_booking_type = str((st.session_state.get("booking_data") or {}).get("type") or "").lower()
-            if (previous_temple.lower() != context_temple.lower()
-                    or current_booking_type == "pandit booking"):
-                st.session_state.booking_data = {}
+            temple_doc = _find_named_temple(context_temple, db) or {"name": context_temple}
+
+    if context_temple:
+        previous = str(st.session_state.get("last_temple") or "")
+        if previous.casefold() != context_temple.casefold():
+            # Preserve the existing Pandit/Kundali selections; only reset a
+            # different temple-service selection when the destination changes.
+            current_type = str((st.session_state.get("booking_data") or {}).get("type") or "").lower()
+            if current_type not in {"pandit booking"} and not any(
+                term in current_type for term in ("kundali", "kundli", "astro")
+            ):
                 st.session_state.service_options = []
                 st.session_state.selected_service_record = None
-                st.session_state.selected_astro_pandit = None
-                st.session_state.selected_astro_pandit_type = None
-                st.session_state.pandit_booking_purpose = ""
-            st.session_state.last_temple = context_temple
-            st.session_state.service_context = context_temple
-            # Preserve the distinctive part of the name the customer selected.
-            # This handles catalogue aliases such as "Somnath" vs "Somnath Mahadev Temple".
-            name_tokens = _temple_identity_tokens(context_temple)
-            query_tokens = set(_temple_identity_tokens(user_input))
-            matched_tokens = [token for token in name_tokens if token in query_tokens]
-            st.session_state.last_temple_match = " ".join(matched_tokens) or context_temple
-    elif st.session_state.get("pending_intent") in ("await_service_category", "service_select"):
-        context_temple = str(st.session_state.get("last_temple") or st.session_state.get("service_context") or "")
-        if context_temple:
-            temple_doc = _find_named_temple(context_temple, db) or {"name": context_temple}
-    context_temple_match = str(st.session_state.get("last_temple_match") or context_temple or "")
+        st.session_state.last_temple = context_temple
+        st.session_state.service_context = context_temple
+        st.session_state.last_temple_match = context_temple
 
-    # A new category choice invalidates any options from the previous category,
-    # while preserving the selected temple so visitors can switch freely.
-    if category in {"pujas", "chadhavas", "prasadams", "darshans", "aartis", "yatra"}:
-        st.session_state.service_options = []
-        st.session_state.selected_service_record = None
-        previous_service = st.session_state.get("booking_data") or {}
-        if previous_service.get("service_category") and previous_service.get("service_category") != category:
-            st.session_state.booking_data = {}
-        if context_temple:
-            st.session_state.pending_intent = "await_service_category"
+    # If the visitor supplied a location with a service (rather than a named temple),
+    # list the matching records for that location instead of asking the same question.
+    location_only_query = bool(location_filter and not context_temple)
 
-    # A destination by itself should ask which service the visitor wants; do not dump
-    # the temple profile and every service category at this stage.
-    if temple_doc and not requested_categories and category in (None, "temples"):
-        temple_name = context_temple or _doc_title(temple_doc)
-        st.session_state.last_temple = temple_name
-        st.session_state.service_context = temple_name
-        details_cues = ("detail", "about", "history", "timing", "schedule", "significance", "information", "jankari", "itihas", "kahan", "where is", "who is")
-        if any(cue in low for cue in details_cues):
-            st.session_state.pending_intent = "await_service_category"
-            return _temple_detail_answer(temple_doc, lang)
+    # Destination only: ask for a service once and retain the destination.
+    if context_temple and not category:
+        details_cues = ("detail", "about", "history", "timing", "schedule",
+                        "significance", "information", "info", "jankari", "itihas")
+        if any(cue in low for cue in details_cues) and temple_doc:
+            record = temple_doc.get("_source_record") or temple_doc
+            if record and any(k in record for k in ("description", "darshanSchedule", "faqs", "visitorGuide")):
+                st.session_state.pending_intent = "await_service_category"
+                return _temple_detail_answer(record, lang)
         st.session_state.pending_intent = "await_service_category"
+        st.session_state.pending_service_category = ""
         options_text = "Yatra, Darshan, Puja, Chadhava, Prasadam or Aarti"
-        return (f"🙏 **{temple_name}**\n\nWhich service would you like to explore: {options_text}?"
-                if lang == "english" else
-                f"🙏 **{temple_name}**\n\nAap kaunsi service dekhna chahenge: Yatra, Darshan, Puja, Chadhava, Prasadam ya Aarti?")
+        return (
+            f"🙏 **{context_temple}**\n\nWhich service would you like to explore: {options_text}?"
+            if lang == "english" else
+            f"🙏 **{context_temple}**\n\nAap kaunsi service dekhna chahenge: Yatra, Darshan, Puja, Chadhava, Prasadam ya Aarti?"
+        )
 
-    # Multiple explicitly requested categories: show a compact combined list, scoped to temple.
-    if len(requested_categories) > 1:
-        options = []
-        for requested_category in requested_categories:
-            category_docs = _get_collection_docs(db, SERVICE_COLLECTIONS.get(requested_category, []), 1000)
-            if requested_category == "yatra":
-                category_docs = [d for d in category_docs if not _is_order_record(d) and _doc_title(d)]
-            else:
-                category_docs = [d for d in category_docs if d.get("isVisible", True) is not False]
-            category_docs = filter_by_location(category_docs)
-            if context_temple:
-                category_docs = [d for d in category_docs if _doc_matches_temple(d, context_temple_match or context_temple)]
-            options.extend({"category": requested_category, "doc": doc} for doc in category_docs)
-        if options:
-            return _store_service_options(options, lang, context=context_temple)
-        temple_record = temple_doc or (_find_named_temple(context_temple, db) if context_temple else None)
-        fallback_parts = []
-        for requested_category in requested_categories:
-            fallback = _temple_category_fallback(requested_category, temple_record, context_temple, lang)
-            if fallback:
-                fallback_parts.append(fallback)
-        if fallback_parts:
-            return "\n\n".join(fallback_parts)
-        return (f"I can help you explore these services at {context_temple or 'your selected destination'}. Which one would you like to start with?"
-                if lang == "english" else
-                f"{context_temple or 'Aapke selected mandir'} par in services ke liye main help kar sakta hoon. Aap kis service se shuru karna chahenge?")
+    # If destination + service were typed together but the destination resolver
+    # did not find a canonical temple row, search the selected service catalogue
+    # with the complete query before asking for a destination again.
+    direct_query_matches = []
+    if (category in {"pujas", "chadhavas", "prasadams", "darshans", "aartis", "yatra"}
+            and not context_temple and not location_only_query
+            and not _is_list_request(user_input)
+            and _temple_identity_tokens(user_input)):
+        direct_query_matches = search_services(
+            db, category, query=user_input, destination="", list_request=False, limit=12
+        )
 
-    # A single requested category: list only that category, optionally filtered by destination.
-    if category is None or category == "temples":
+    # Service only: ask for the one missing destination, not a generic service menu.
+    if category in {"pujas", "chadhavas", "prasadams", "darshans", "aartis", "yatra"} and not context_temple and not location_only_query:
+        if not direct_query_matches and not _is_list_request(user_input):
+            st.session_state.pending_service_category = category
+            st.session_state.pending_intent = "await_destination_for_service"
+            label = {"pujas": "Puja", "chadhavas": "Chadhava", "prasadams": "Prasadam",
+                     "darshans": "Darshan", "aartis": "Aarti", "yatra": "Yatra"}.get(category, "service")
+            return (
+                f"Which temple or destination do you need {label} for?"
+                if lang == "english" else
+                f"Aapko {label} kis mandir ya destination ke liye chahiye?"
+            )
+
+    # Explicit requests for every service at a selected destination.
+    all_services_request = any(phrase in low for phrase in (
+        "all services", "all the services", "services available", "available services",
+        "what services", "which services", "what do you offer", "sabhi services",
+        "saari services", "kaunsi services", "kya kya services"
+    ))
+    if context_temple and all_services_request:
+        combined = []
+        for requested_category in ("pujas", "chadhavas", "prasadams", "darshans", "aartis", "yatra"):
+            for doc in search_services(db, requested_category, query="", destination=context_temple,
+                                       list_request=True, limit=6):
+                combined.append({"category": requested_category, "doc": doc})
+        if combined:
+            return _store_service_options(combined, lang, context=context_temple)
+        return (
+            f"I couldn't find published service listings for {context_temple}."
+            if lang == "english" else
+            f"{context_temple} ke liye published service listings nahi mili."
+        )
+
+    # General temple catalogue list.
+    if category is None and _service_category(user_input) == "temples" and _is_list_request(user_input):
+        temple_docs = load_category_records(db, "temples")
+        if temple_docs:
+            return _store_service_options([{"category": "temples", "doc": doc} for doc in temple_docs],
+                                          lang, context="Available destinations")
+
+    if not category:
         return None
-    docs = _get_collection_docs(db, SERVICE_COLLECTIONS.get(category, []), 1000)
-    # If the visitor names a specific item (e.g. Tirupati Balaji Laddu), rank matching
-    # catalogue records first instead of showing an unrelated generic category list.
-    product_terms = [term for term in ("laddu", "ladoo", "laddoo", "peda", "panchamrit", "panchamirtham")
-                     if re.search(r"\b" + re.escape(term) + r"\b", low)]
-    if product_terms and docs:
-        def _record_text(record):
-            return " ".join(str(record.get(key, "")) for key in
-                            ("name", "title", "displayName", "temple", "templeName", "destination",
-                             "description", "about", "details", "type", "serviceName")).lower()
-        matched_products = [doc for doc in docs if any(term in _record_text(doc) for term in product_terms)]
-        if matched_products:
-            docs = matched_products
-    if category == "yatra":
-        docs = [d for d in docs if not _is_order_record(d) and _doc_title(d)]
-    else:
-        docs = [d for d in docs if d.get("isVisible", True) is not False]
-    docs = filter_by_location(docs)
-    if context_temple:
-        docs = [d for d in docs if _doc_matches_temple(d, context_temple_match or context_temple)
-                or _doc_is_general_temple_service(d)]
+
+    # Search records for the selected category. When a destination is present,
+    # the shared resolver checks all Mongo field-name variants and official pages.
+    docs = direct_query_matches or search_services(
+        db, category, query=user_input,
+        destination=context_temple if context_temple else "",
+        list_request=_is_list_request(user_input) or location_only_query,
+        limit=12,
+    )
+
+    # If user asked for several categories, gather each category but keep the same
+    # destination constraint. This is a real list request, not an accidental menu.
+    if len(requested_categories) > 1:
+        combined = []
+        for requested_category in requested_categories:
+            for doc in search_services(
+                db, requested_category, query=user_input,
+                destination=context_temple if context_temple else "",
+                list_request=True, limit=8
+            ):
+                combined.append({"category": requested_category, "doc": doc})
+        if combined:
+            return _store_service_options(combined, lang, context=context_temple or location_filter or "")
+        return (
+            "I couldn't find matching published listings for those services. Our team can check the current arrangements."
+            if lang == "english" else
+            "In services ki published listing nahi mili. Hamari team current arrangements check kar sakti hai."
+        )
+
+    # If destination-specific search has no exact record, try temple FAQ/visitor data
+    # before saying the service listing is unavailable.
+    if not docs and context_temple:
+        temple_record = temple_doc.get("_source_record") if temple_doc else None
+        if not temple_record:
+            temple_record = _find_named_temple(context_temple, db)
+        if temple_record:
+            fallback = _temple_category_fallback(category, temple_record, context_temple, lang)
+            if fallback:
+                return fallback
+
     if not docs:
-        temple_record = temple_doc or _find_named_temple(context_temple, db) if context_temple else None
-        fallback = _temple_category_fallback(category, temple_record, context_temple, lang)
-        if fallback:
-            return fallback
         label = {"pujas": "Puja", "chadhavas": "Chadhava", "prasadams": "Prasadam",
                  "darshans": "Darshan", "aartis": "Aarti", "yatra": "Yatra"}.get(category, "service")
-        if lang == "english":
-            return (f"I can help you with {label} at {context_temple or 'your selected destination'}. "
-                    "Tell me what you would like to know or request, and I will guide you.")
-        return (f"{context_temple or 'Aapke selected mandir'} ke liye {label} mein main help kar sakta hoon. "
-                "Aap batayein aapko kya jankari ya kis tarah ki request chahiye.")
+        if context_temple:
+            return (
+                f"I couldn't find a published {label} listing for {context_temple}. I won't guess the details; our team can verify the current arrangement."
+                if lang == "english" else
+                f"{context_temple} ke liye published {label} listing nahi mili. Main details guess nahi karunga; hamari team current arrangement verify kar sakti hai."
+            )
+        return (
+            f"I couldn't find a matching {label} listing. Please share the temple/destination, or ask for the available {label} list."
+            if lang == "english" else
+            f"Matching {label} listing nahi mili. Mandir/destination batayein ya available {label} ki list maangein."
+        )
 
-    options = [{"category": category, "doc": doc} for doc in docs]
-    # If only one matching option exists, show its concise details directly.
-    if len(options) == 1:
-        item = options[0]
-        doc = item["doc"]
-        title = _doc_title(doc) or _clean_text(_service_field(doc, "type", "serviceName"), 160) or "Service"
-        temple = _service_field(doc, "temple", "templeName", "destination") or context_temple
+    # One result: answer immediately with details, store selection for follow-ups/booking.
+    if len(docs) == 1:
+        doc = docs[0]
+        title = _doc_title(doc) or _clean_text(_service_field(doc, "type", "serviceName"), 180) or "Service"
+        temple = _service_field(doc, "temple", "templeName", "temple_name",
+                                "destination", "destinationName", "destination_name") or context_temple
         booking_data = dict(st.session_state.get("booking_data") or {})
         booking_data.update({
             "service_category": category,
             "selected_service": title,
-            "selected_temple": str(temple or ""),
-            "service_details": _clean_text(_service_field(doc, "description", "about", "details"), 180),
-            "type": {"pujas": "Puja Booking", "chadhavas": "Chadhava Booking", "prasadams": "Prasadam Booking",
-                     "darshans": "Darshan Booking", "aartis": "Aarti Booking", "yatra": "Yatra Booking"}.get(category, "Service Booking")
+            "selected_temple": str(temple or context_temple or ""),
+            "service_details": _clean_text(_service_field(doc, "description", "about", "details", "content"), 700),
+            "type": {"pujas": "Puja Booking", "chadhavas": "Chadhava Booking",
+                     "prasadams": "Prasadam Booking", "darshans": "Darshan Booking",
+                     "aartis": "Aarti Booking", "yatra": "Yatra Booking"}.get(category, "Service Booking")
         })
         st.session_state.booking_data = booking_data
         st.session_state.selected_service_record = doc
-        st.session_state.pending_intent = "await_service_category" if context_temple else ""
+        st.session_state.pending_intent = "await_service_category"
+        st.session_state.pending_service_category = ""
         detail = _format_service_doc(category, doc, lang, include_prompt=False)
-        return detail + ("\n\nWould you like to book this service?" if lang == "english"
-                         else "\n\nKya aap is service ki booking karna chahenge?")
+        return detail + (
+            "\n\nWould you like to book this service?" if lang == "english"
+            else "\n\nKya aap is service ki booking karna chahenge?"
+        )
 
-    return _store_service_options(options, lang, context=context_temple)
+    options = [{"category": category, "doc": doc} for doc in docs]
+    st.session_state.pending_service_category = ""
+    return _store_service_options(options, lang, context=context_temple or location_filter or "")
+
+
+def _rag_information_fallback(query, history, lang):
+    """Use the existing RAG knowledge base for questions outside structured flows."""
+    try:
+        from qa_handler import handle_information_request
+        booking_context = {
+            "temple": st.session_state.get("last_temple") or "Not specified yet"
+        }
+        answer = handle_information_request(
+            query=query,
+            history=history or [],
+            booking=booking_context,
+            sub_intent="GENERAL",
+            pending_question=None,
+        )
+        if answer and answer.strip():
+            return answer.strip()
+    except Exception as exc:
+        print(f"[app] RAG fallback unavailable: {type(exc).__name__}")
+    return None
+
 
 def get_pandit_answer(pending_q, lang):
 
@@ -2705,101 +3067,6 @@ if user_input:
     st.session_state.pending_query = user_input
     st.rerun()
 
-# 2. Ab asli jawab banao - is time pe screen pe typing dikhega, white screen nahi
-if st.session_state.get("pending_query"):
-    pending_q = st.session_state.pending_query
-
-    history = []
-    msgs = st.session_state.messages[-8:-2]
-    i = 0
-    while i < len(msgs) - 1:
-        if msgs[i]["role"] == "user" and msgs[i + 1]["role"] == "assistant":
-            history.append({
-                "user": msgs[i]["content"],
-                "assistant": msgs[i + 1]["content"]
-            })
-            i += 2
-        else:
-            i += 1
-
-    # ===== SESSION MEMORY: retain destination/date/people across turns =====
-    mem = st.session_state.user_memory
-    low = pending_q.lower()
-    extracted_details = extract_booking_details(pending_q)
-    if extracted_details.get("destination"):
-        mem["temple"] = extracted_details["destination"]
-        mem["destination"] = extracted_details["destination"]
-    if extracted_details.get("date"):
-        mem["date"] = extracted_details["date"]
-    if extracted_details.get("city"):
-        mem["departure_city"] = extracted_details["city"]
-    if extracted_details.get("people"):
-        mem["people"] = extracted_details["people"]
-    st.session_state.user_memory = mem
-
-        # ---------------------------------------------------
-    # 2. MEMORY + LANGUAGE - PROFESSIONAL - FINAL
-    # ---------------------------------------------------
-    # MEMORY: Temple / Date yaad rahega, dobara nahi puchega
-    # LANGUAGE: User jis language me puchega, jawab usi me jayega
-    # English -> English ONLY, Hinglish -> Hinglish ONLY
-    # ---------------------------------------------------
-    lang = detect_language(pending_q)
-    if low.strip().isdigit() and st.session_state.get("pending_intent") in ("service_select", "pandit_select", "astro_select"):
-        lang = st.session_state.get("user_lang") or lang
-    st.session_state.user_lang = lang
-    # Only English and Roman-script Hinglish are used for customer-facing replies.
-
-    if lang == "english":
-        lang_instruction = (
-            "Reply in ENGLISH ONLY. "
-            "Use simple, professional English like a helpful service advisor. "
-            "Never mention internal systems, databases, collections, JSON files, or technical implementation. "
-            "Do NOT use Hindi words. Do NOT use Devanagari script."
-        )
-    else:
-        lang_instruction = (
-            "Reply in HINGLISH ONLY. "
-            "Hindi in English letters only. "
-            "Use natural, simple, professional Hinglish like a helpful service advisor. "
-            "Never mention internal systems, databases, collections, JSON files, or technical implementation. "
-            "Do NOT use Devanagari script. Do NOT reply in pure English."
-        )
-
-    memory_text = (
-        f"[MEMORY: Destination/Temple={mem.get('destination') or mem.get('temple')}, "
-        f"Date={mem.get('date')}, Departure city={mem.get('departure_city')}, "
-        f"Travellers={mem.get('people')}. "
-        f"If destination and date are already known, DO NOT ask them again. "
-        f"Ask only for the next missing information.]"
-    )
-    # === OFFICIAL WEBSITE - namandarshan.com se liya hua - JHOOT NAHI BOLNA ===
-    # Website pe jo hai wahi yaha hai. Naya mandir website pe aaye to hi yaha add karna.
-    WEBSITE_SERVICES = {
-    "uttarakhand": ["Badrinath", "Kedarnath", "Gangotri", "Yamunotri"],
-    "uttar pradesh": ["Banke Bihari Vrindavan", "Prem Mandir Vrindavan", "Radha Raman Vrindavan", "Gokul", "Nand Bhavan", "Ayodhya", "Kashi Vishwanath"],
-    "maharashtra": ["Shirdi Sai Baba", "Trimbakeshwar", "Siddhivinayak Mumbai", "Grishneshwar", "Shani Shingnapur"],
-    "jharkhand": ["Baidyanath Dham Deoghar"],
-    "gujarat": ["Somnath"],
-    "west bengal": ["Dakshineswar Kali", "Kalighat Kali"],
-    "madhya pradesh": ["Omkareshwar"],
-    "odisha": ["Puri Jagannath", "Lingaraj"],
-    "tamil nadu": ["Meenakshi Amman Madurai", "Adiyogi"],
-    "punjab": ["Golden Temple Amritsar"],
-    "kerala": ["Padmanabhaswamy"],
-    "delhi": ["Swaminarayan Akshardham"],
-    "assam": ["Kamakhya"],
-    "rajasthan": ["Khatu Shyam Ji", "Govind Dev Ji Jaipur"],
-    "himachal": ["Naina Devi"],
-    "bihar": ["Mahabodhi Bodh Gaya"], # Website pe Bihar me abhi direct Darshan page nahi hai, Puja me hai - isliye 1 hi rakha hai
-    "andhra pradesh": ["Yaganti", "Mahanandi"],
-    "telangana": ["Gnana Saraswathi"],
-    "karnataka": ["Belur Chennakesava"],
-}
-# ==========================================
-# DYNAMIC TEMPLE SEARCH
-# ==========================================
-
 def search_temples_by_location(location):
     db = get_db()
     if db is None or not location:
@@ -2854,14 +3121,19 @@ def get_location_catalog_answer(user_input, lang):
     # If this is a specific temple selected from a previous state-wise list,
     # let the temple/service flow handle it instead of treating it as a city search.
     db = get_db()
-    if db is not None and _find_named_temple(user_input, db):
-        return None
     location = None
     for state, aliases in _LOCATION_ALIASES.items():
         if any(re.search(r"\b" + re.escape(alias) + r"\b", low) for alias in aliases):
             location = state
             break
     if not location:
+        return None
+    location_words = set(_temple_identity_tokens(low))
+    alias_words = set(_temple_identity_tokens(location))
+    # A bare city/state (or city + "temples") should return its catalogue list.
+    if location_words and location_words.issubset(alias_words | {"temple", "temples", "mandir", "mandirs"}):
+        pass
+    elif db is not None and _find_named_temple(user_input, db):
         return None
     # If a service category is explicitly requested, let the service catalogue
     # answer it instead of returning a state-wide temple list.
@@ -3304,6 +3576,14 @@ if st.session_state.get("pending_query"):
         response = booking_reply(pending_q, lang)
 
     # ============================
+    # SERVICE FIRST -> DESTINATION SECOND
+    # The service category is already known; the next message is the destination.
+    # Do not ask the visitor for the service again.
+    # ============================
+    elif st.session_state.get("pending_intent") == "await_destination_for_service":
+        response = database_service_answer(pending_q, lang)
+
+    # ============================
     # TEMPLE -> SERVICE CATEGORY CONTINUATION
     # Handle a category reply directly against the selected temple context.
     # This prevents an earlier Darshan/Yatra response from being reused when
@@ -3453,6 +3733,15 @@ if st.session_state.get("pending_query"):
             response = get_location_catalog_answer(pending_q, lang)
             if response is None:
                 response = database_service_answer(pending_q, lang)
+
+        # ============================
+        # RAG INFORMATION FALLBACK
+        # Structured catalogue answers take priority. For other information
+        # questions, use the existing Mongo/FAISS knowledge base before falling
+        # back to the generic service introduction.
+        # ============================
+        if response is None:
+            response = _rag_information_fallback(pending_q, history, lang)
 
         # ============================
         # GENERAL SALES ASSISTANT FALLBACK
