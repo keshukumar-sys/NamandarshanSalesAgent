@@ -3,15 +3,19 @@ import uuid
 import datetime
 import re
 import time
+import json
+import requests
+from html.parser import HTMLParser
+from urllib.parse import quote_plus, urlparse, urljoin
 from memory import save_memory
 
-# MongoDB-only service catalogue helpers (kept in app.py to avoid extra modules).
+# Service catalogue + official-site lookup helpers (all kept in app.py).
 import threading
 from typing import Any
 
 _CACHE_LOCK = threading.Lock()
 _MONGO_CACHE = {}
-_CACHE_TTL = 300
+_CACHE_TTL = 1800
 CATEGORY_COLLECTIONS = {
     "temples": ("temples", "temple"),
     "pujas": ("pujas", "puja", "puja2"),
@@ -72,15 +76,43 @@ STOP_WORDS = {
     "kaunse", "konse", "karna", "karni", "kar", "do",
 }
 
-def _plain(value: Any, limit: int = 7000) -> str:
+def _plain(value: Any, limit: int = 2500) -> str:
     if value is None:
         return ""
     if isinstance(value, dict):
-        return " ".join(f"{k}: {_plain(v, 500)}" for k, v in list(value.items())[:30])
+        parts = []
+        for k, v in value.items():
+            if str(k).lower() in ("_id", "id", "createdat", "updatedat", "__v"):
+                continue
+            txt = _plain(v, 500)
+            if txt:
+                parts.append(f"{k}: {txt}")
+        return " ".join(parts)[:limit]
     if isinstance(value, (list, tuple, set)):
-        return " ".join(_plain(v, 500) for v in list(value)[:40])
+        return " ".join(_plain(v, 500) for v in list(value)[:20])[:limit]
     value = re.sub(r"<[^>]+>", " ", str(value))
+    value = re.sub(r"_id:\s*[a-f0-9]{24};?", "", value, flags=re.I)
     return re.sub(r"\s+", " ", value).strip()[:limit]
+
+def _clean_timing(timing) -> str:
+    if not timing:
+        return "Timing not available"
+    if isinstance(timing, list):
+        lines = []
+        for item in timing[:5]:
+            if isinstance(item, dict):
+                label = _plain(item.get("label",""), 120)
+                time_val = _plain(item.get("time",""), 160)
+                if label and time_val:
+                    lines.append(f"- **{label}**: {time_val}")
+                elif time_val:
+                    lines.append(f"- {time_val}")
+        return "\n".join(lines) if lines else "Timing not available"
+    if isinstance(timing, dict):
+        label = _plain(timing.get("label",""), 120)
+        time_val = _plain(timing.get("time",""), 160)
+        return f"- **{label}**: {time_val}" if label else time_val or "Timing not available"
+    return _plain(timing, 300)
 
 def tokens(value: Any) -> list[str]:
     words = re.findall(r"[a-z0-9]+", _plain(value, 4000).lower())
@@ -115,7 +147,7 @@ def _is_order_record(doc: dict) -> bool:
                            "title", "temple_name", "templeName")
     )
 
-def _load_collection(db, collection_name: str, limit: int = 1600) -> list[dict]:
+def _load_collection(db, collection_name: str, limit: int = 500) -> list[dict]:
     key = (str(getattr(db, "name", "db")), collection_name)
     now = time.monotonic()
     with _CACHE_LOCK:
@@ -131,7 +163,7 @@ def _load_collection(db, collection_name: str, limit: int = 1600) -> list[dict]:
         _MONGO_CACHE[key] = (now + _CACHE_TTL, docs)
     return [dict(d) for d in docs]
 
-def load_category_records(db, category: str, limit: int = 1600) -> list[dict]:
+def load_category_records(db, category: str, limit: int = 500) -> list[dict]:
     """Merge every compatible collection alias instead of stopping at the first one."""
     if db is None:
         return []
@@ -234,20 +266,314 @@ def resolve_destination(query: str, db=None) -> dict | None:
     return None
 
 
+
+
+# -------------------- Official Naman Darshan website lookup --------------------
+# Service answers are grounded in the relevant official detail page. Search results
+# are cached briefly to keep repeat questions fast; no service/product catalogue is
+# hardcoded here.
+_OFFICIAL_CACHE = {}
+_OFFICIAL_CACHE_LOCK = threading.Lock()
+_OFFICIAL_CACHE_TTL = 1200
+_OFFICIAL_BASE = "https://namandarshan.com"
+_OFFICIAL_CATEGORY_PATH = {
+    "pujas": ("puja", "pujas"),
+    "chadhavas": ("chadhava", "chadhavas"),
+    "prasadams": ("prasadam", "prasadams"),
+    "darshans": ("darshan", "darshans"),
+    "aartis": ("aarti", "aartis"),
+    "yatra": ("yatra", "packages"),
+}
+_OFFICIAL_CATEGORY_TERMS = {
+    "pujas": ("puja", "pooja", "ritual", "abhishek", "havan"),
+    "chadhavas": ("chadhava", "chadava", "offering"),
+    "prasadams": ("prasadam", "prasad", "laddu", "ladoo", "laddoo"),
+    "darshans": ("darshan", "guided"),
+    "aartis": ("aarti", "arti"),
+    "yatra": ("yatra", "package", "pilgrimage", "tour"),
+}
+
+class _OfficialHTMLParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.links = []
+        self.meta = {}
+        self.text_parts = []
+        self.paragraphs = []
+        self._anchor_href = ""
+        self._anchor_text = []
+        self._in_title = False
+        self._title_text = []
+        self._in_paragraph = False
+        self._paragraph_text = []
+        self._script_type = ""
+        self._script_text = []
+        self.jsonld = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "meta":
+            key = (attrs.get("property") or attrs.get("name") or "").lower()
+            val = attrs.get("content") or ""
+            if key and val:
+                self.meta[key] = val
+        elif tag == "a":
+            self._anchor_href = attrs.get("href") or ""
+            self._anchor_text = []
+        elif tag == "title":
+            self._in_title = True
+            self._title_text = []
+        elif tag == "p":
+            self._in_paragraph = True
+            self._paragraph_text = []
+        elif tag == "script":
+            self._script_type = (attrs.get("type") or "").lower()
+            self._script_text = []
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self._anchor_href:
+            self.links.append((self._anchor_href, " ".join(self._anchor_text).strip()))
+            self._anchor_href = ""
+            self._anchor_text = []
+        elif tag == "title":
+            self._in_title = False
+        elif tag == "p":
+            value = " ".join(self._paragraph_text).strip()
+            if value:
+                self.paragraphs.append(value)
+            self._in_paragraph = False
+        elif tag == "script":
+            if "ld+json" in self._script_type and self._script_text:
+                self.jsonld.append("".join(self._script_text))
+            self._script_type = ""
+            self._script_text = []
+
+    def handle_data(self, data):
+        value = " ".join((data or "").split())
+        if not value:
+            return
+        if self._script_type:
+            self._script_text.append(data)
+            return
+        if self._anchor_href:
+            self._anchor_text.append(value)
+        if self._in_title:
+            self._title_text.append(value)
+        if self._in_paragraph:
+            self._paragraph_text.append(value)
+        self.text_parts.append(value)
+
+
+def _official_clean(value, limit=1800):
+    value = re.sub(r"<[^>]+>", " ", str(value or ""))
+    value = re.sub(r"\s+", " ", value).strip()
+    return value[:limit]
+
+
+def _official_jsonld(parser):
+    found = []
+    def walk(node):
+        if isinstance(node, dict):
+            found.append(node)
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+    for raw in parser.jsonld:
+        try:
+            walk(json.loads(raw))
+        except Exception:
+            continue
+    product = next((x for x in found if any(
+        typ.lower() in {"product", "service", "touristtrip", "trip"}
+        for typ in ([x.get("@type")] if isinstance(x.get("@type"), str)
+                    else x.get("@type", []) if isinstance(x.get("@type"), list) else [])
+    )), {})
+    offers = product.get("offers") or {}
+    if isinstance(offers, list):
+        offers = offers[0] if offers else {}
+    return product, offers
+
+
+def _official_parse_page(html):
+    parser = _OfficialHTMLParser()
+    parser.feed(html or "")
+    product, offers = _official_jsonld(parser)
+    title = _official_clean(
+        product.get("name") or parser.meta.get("og:title") or
+        parser.meta.get("twitter:title") or " ".join(parser._title_text), 240
+    )
+    description = _official_clean(
+        product.get("description") or parser.meta.get("og:description") or
+        parser.meta.get("description") or parser.meta.get("twitter:description"), 1400
+    )
+    price = offers.get("price") or offers.get("lowPrice") or parser.meta.get("product:price:amount") or ""
+    currency = offers.get("priceCurrency") or parser.meta.get("product:price:currency") or ""
+    if price:
+        price = (str(currency) + " " if currency else "₹ ") + str(price)
+    visible = _official_clean(" ".join(parser.text_parts), 15000)
+    return {
+        "title": title, "description": description, "price": price,
+        "links": parser.links, "paragraphs": parser.paragraphs,
+        "visible": visible, "product": product,
+        "meta": parser.meta,
+    }
+
+
+def _official_fetch(url, timeout=4):
+    parsed = urlparse(url)
+    if parsed.netloc.lower() not in {"namandarshan.com", "www.namandarshan.com"}:
+        return None
+    try:
+        response = requests.get(
+            url, timeout=timeout, headers={"User-Agent": "NamanDarshanServiceAssistant/1.0"}
+        )
+        if response.status_code != 200 or "text/html" not in response.headers.get("Content-Type", ""):
+            return None
+        return _official_parse_page(response.text)
+    except Exception as exc:
+        print(f"[official-site] fetch failed: {type(exc).__name__}")
+        return None
+
+
+def _official_relevant_path(url, category):
+    path = urlparse(url).path.strip("/").lower()
+    if not path or path in {"puja", "pujas", "prasadam", "prasadams", "chadhava",
+                            "chadhavas", "darshan", "darshans", "aarti", "aartis",
+                            "yatra", "packages"}:
+        return False
+    allowed = _OFFICIAL_CATEGORY_PATH.get(category, ())
+    return any(path.startswith(prefix + "/") for prefix in allowed)
+
+
+def _official_site_search(category, query="", destination="", limit=6):
+    """Search official WordPress/site archive pages and return matching detail-page docs."""
+    key = (str(category), re.sub(r"\s+", " ", str(query or "")).strip().lower(),
+           re.sub(r"\s+", " ", str(destination or "")).strip().lower(), int(limit))
+    now = time.time()
+    with _OFFICIAL_CACHE_LOCK:
+        cached = _OFFICIAL_CACHE.get(key)
+        if cached and now - cached[0] < _OFFICIAL_CACHE_TTL:
+            return [dict(x) for x in cached[1]]
+
+    q_tokens = set(tokens(query))
+    d_tokens = set(tokens(destination))
+    category_terms = set(_OFFICIAL_CATEGORY_TERMS.get(category, ()))
+    # Remove generic category words from product matching, but retain item/destination words.
+    item_tokens = q_tokens - category_terms - {"temple", "mandir", "online", "booking", "book",
+                                                "please", "details", "info", "information",
+                                                "tell", "show", "me", "about", "the", "for"}
+    search_text = " ".join(x for x in (destination, query) if x).strip()
+    if not search_text:
+        search_text = " ".join(_OFFICIAL_CATEGORY_TERMS.get(category, ()))
+    category_paths = _OFFICIAL_CATEGORY_PATH.get(category, ())
+
+    candidate_scores = {}
+    archive_urls = [_OFFICIAL_BASE + "/" + p for p in category_paths[:1]]
+    search_urls = []
+    if search_text:
+        search_urls.append(_OFFICIAL_BASE + "/?s=" + quote_plus(search_text))
+        # A compact query helps WordPress search when a full natural-language question is used.
+        compact = " ".join((list(d_tokens)[:4] + list(item_tokens)[:5]))
+        if compact and compact.lower() != search_text.lower():
+            search_urls.append(_OFFICIAL_BASE + "/?s=" + quote_plus(compact))
+
+    for page_url in search_urls + archive_urls:
+        parsed_page = _official_fetch(page_url, timeout=4)
+        if not parsed_page:
+            continue
+        for href, anchor_text in parsed_page["links"]:
+            full_url = urljoin(page_url, href)
+            if not _official_relevant_path(full_url, category):
+                continue
+            if urlparse(full_url).netloc.lower() not in {"namandarshan.com", "www.namandarshan.com"}:
+                continue
+            candidate_text = (anchor_text + " " + urlparse(full_url).path.replace("-", " ")).lower()
+            c_tokens = set(tokens(candidate_text))
+            if d_tokens:
+                d_score = len(d_tokens & c_tokens) / max(1, len(d_tokens))
+                if d_score < 0.5:
+                    continue
+            else:
+                d_score = 1.0
+            item_score = len(item_tokens & c_tokens) / max(1, len(item_tokens)) if item_tokens else 0.0
+            q_score = len(q_tokens & c_tokens) / max(1, len(q_tokens)) if q_tokens else 0.0
+            score = d_score * 6 + item_score * 8 + q_score * 2
+            if score > candidate_scores.get(full_url, 0):
+                candidate_scores[full_url] = score
+
+    # If WordPress search didn't yield cards, category archive links may still provide them.
+    ranked_urls = [url for url, score in sorted(candidate_scores.items(),
+                    key=lambda item: item[1], reverse=True)[:max(limit * 2, 8)]]
+    docs = []
+    for url in ranked_urls:
+        page = _official_fetch(url, timeout=4)
+        if not page:
+            continue
+        title = page["title"] or _official_clean(urlparse(url).path.split("/")[-1].replace("-", " "), 220)
+        full_text = page["visible"].lower()
+        title_text = title.lower()
+        d_score = len(d_tokens & set(tokens(title + " " + url))) / max(1, len(d_tokens)) if d_tokens else 1.0
+        if d_tokens and d_score < 0.5:
+            continue
+        item_score = len(item_tokens & set(tokens(title + " " + page["description"]))) / max(1, len(item_tokens)) if item_tokens else 0.0
+        # Keep a specific service/product page, not a general temple page.
+        if item_tokens and item_score == 0 and not any(term in title_text for term in category_terms):
+            continue
+
+        description = page["description"]
+        if not description or len(description) < 45:
+            scored_paragraphs = []
+            for paragraph in page["paragraphs"]:
+                clean = _official_clean(paragraph, 900)
+                if len(clean) < 45 or len(clean) > 950:
+                    continue
+                p_tokens = set(tokens(clean))
+                score = len((item_tokens | d_tokens) & p_tokens)
+                scored_paragraphs.append((score, clean))
+            scored_paragraphs.sort(key=lambda x: x[0], reverse=True)
+            description = " ".join(p for _, p in scored_paragraphs[:2]) or page["visible"][:650]
+
+        product = page["product"] or {}
+        doc = {
+            "name": title, "title": title,
+            "temple_name": destination or _official_clean(urlparse(url).path.split("/")[-1].replace("-", " "), 160),
+            "location": _official_clean(product.get("areaServed") or "", 200),
+            "description": _official_clean(description, 900),
+            "price": page["price"],
+            "ingredients": _official_clean(product.get("ingredients") or "", 300),
+            "url": url, "_official_source": True, "_official_category": category,
+        }
+        docs.append((candidate_scores.get(url, 0) + item_score * 3, doc))
+        if len(docs) >= limit:
+            break
+
+    docs.sort(key=lambda x: x[0], reverse=True)
+    result = [doc for _, doc in docs]
+    with _OFFICIAL_CACHE_LOCK:
+        _OFFICIAL_CACHE[key] = (now, [dict(x) for x in result])
+    return result
+
+# ---------------------------------------------------------------------------
+
+
 def search_services(db, category: str, query: str = "", destination: str = "",
                     list_request: bool = False, limit: int = 8) -> list[dict]:
-    """Return destination-specific Mongo records; official site is the fallback."""
+    """Search official Naman Darshan detail pages first, then matching Mongo records."""
+    official_docs = []
+    try:
+        official_docs = _official_site_search(
+            category, query=query, destination=destination, limit=min(limit, 8)
+        )
+    except Exception as exc:
+        print(f"[official-site] search failed: {type(exc).__name__}")
+
     records = load_category_records(db, category)
     d_tokens = set(tokens(destination))
     q_tokens = set(tokens(query))
-    product_tokens = {
-        word for word in ("laddu", "ladoo", "laddoo", "peda", "panchamrit",
-                           "panchamirtham", "pulihora", "khaja", "boondi")
-        if re.search(r"\b" + re.escape(word) + r"\b", str(query or "").lower())
-    }
     ranked = []
     for doc in records:
-        title = title_of(doc)
         dest = destination_of(doc)
         searchable = " ".join(
             _plain(doc.get(k), 2500) for k in
@@ -263,25 +589,28 @@ def search_services(db, category: str, query: str = "", destination: str = "",
         destination_score = (len(d_tokens & available) / len(d_tokens)) if d_tokens else 1.0
         if d_tokens and destination_score < 0.50:
             continue
-        product_score = sum(
-            1 for term in product_tokens
-            if re.search(r"\b" + re.escape(term) + r"\b", searchable.lower())
-        )
         query_score = len(q_tokens & available) if q_tokens else 0
-        if product_tokens and product_score == 0:
-            continue
         if q_tokens and query_score == 0:
             continue
-        # Prefer records whose explicit destination field matches, then exact item terms.
         explicit_dest = set(tokens(dest))
-        score = destination_score * 10 + product_score * 5 + query_score
+        score = destination_score * 10 + query_score
         if d_tokens and d_tokens.issubset(explicit_dest):
             score += 5
         ranked.append((score, doc))
     ranked.sort(key=lambda item: item[0], reverse=True)
-    if ranked:
-        return [doc for _, doc in ranked[:limit]]
-    return []
+    mongo_docs = [doc for _, doc in ranked[:limit]]
+
+    combined, seen = [], set()
+    for doc in official_docs + mongo_docs:
+        url = str(doc.get("url") or doc.get("permalink") or "")
+        identity = (str(_doc_title(doc) or "").strip().lower(), url.lower())
+        if identity in seen:
+            continue
+        seen.add(identity)
+        combined.append(doc)
+        if len(combined) >= limit:
+            break
+    return combined
 
 def find_selected_detail(record: dict, query: str) -> str | None:
     """Find a selected service's answer for timing/price/ingredients/delivery follow-ups."""
@@ -308,7 +637,9 @@ def find_selected_detail(record: dict, query: str) -> str | None:
     }[kind]
     value = _get(record, *fields)
     if value:
-        return f"{kind.title()}: {_plain(value, 1000)}"
+        if kind == "timing":
+            return f"**Timing:**\n{_clean_timing(value)}"
+        return f"**{kind.title()}:** {_plain(value, 1000)}"
     description = _plain(_get(record, "description", "details", "about", "content", "faqs"), 6500)
     sentences = re.split(r"(?<=[.!?])\s+|(?<=\?)\s+", description)
     matches = [sentence.strip() for sentence in sentences
@@ -1323,7 +1654,7 @@ def _format_service_doc(category, doc, lang, include_prompt=True):
     if price != "":
         parts.append(f"Price: {_clean_text(price, 140)}")
     if description:
-        parts.append(f"Details: {_clean_text(description, 650)}")
+        parts.append(f"Details: {_clean_text(description, 360)}")
     for field, label_text in (
         ("ingredients", "Ingredients"), ("items_included", "Included"),
         ("inclusions", "Inclusions"), ("delivery_info", "Delivery"),
@@ -1331,9 +1662,9 @@ def _format_service_doc(category, doc, lang, include_prompt=True):
     ):
         value = _service_field(doc, field)
         if value:
-            parts.append(f"{label_text}: {_clean_text(value, 300)}")
+            parts.append(f"{label_text}: {_clean_text(value, 180)}")
     url = _service_field(doc, "url", "permalink", "service_url", "product_url", "link")
-    if url:
+    if url and "namandarshan.com" in str(url).lower():
         parts.append(f"Official details: {url}")
     if include_prompt:
         parts.append("\nIf you want to proceed, say 'book this service'." if lang == "english"
@@ -1652,7 +1983,7 @@ def _select_service_option(user_input, lang):
 def database_service_answer(user_input, lang):
     """
     Context-aware service resolver.
-    MongoDB is searched first; official Naman Darshan service pages are the fallback.
+    Official Naman Darshan detail pages are searched first, followed by matching MongoDB records.
     Destination and service can be supplied in either order and are retained between turns.
     """
     db = get_db()
